@@ -39,6 +39,7 @@ for ARM in $ARMS; do
     1m_s80_eff_shared_buf250k) ARM_EXTRA="$SHARED buffer.max_size=250000" ;;
     1m_s80_eff_shared_buf100k) ARM_EXTRA="$SHARED buffer.max_size=100000" ;;
     1m_s80_eff_shared_dynbp) ARM_EXTRA="$SHARED $DYNBP" ;;
+    1m_s80_eff_shared_dynbp_buf100k) ARM_EXTRA="$SHARED $DYNBP buffer.max_size=100000" ;;   # replay buffer 100k on the 1M best recipe
     1m_s80_eff_shared_dynbp_imag32) ARM_EXTRA="$SHARED $DYNBP model.imag_horizon=32" ;;
     1m_s512_eff_shared_dynbp_imag32) RATIO=512; ARM_EXTRA="$SHARED $DYNBP model.imag_horizon=32" ;;
     2m_s80_eff_shared_dynbp_imag32) ARM_EXTRA="$SHARED $DYNBP model.imag_horizon=32"; ARM_STEPS=2000000 ;;
