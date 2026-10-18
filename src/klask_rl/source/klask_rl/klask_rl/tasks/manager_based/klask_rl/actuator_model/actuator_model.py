@@ -44,7 +44,7 @@ class ActuatorModelWrapper(Wrapper):
 
     def __init__(
         self, env, device="cuda", model_file=None, pos_idx=slice(0, 2), vel_idx=slice(2, 4), obs_vel_unit=1.0,
-        obs_pos_unit=(1.0, 1.0), pegs=(0, 1),
+        obs_pos_unit=(1.0, 1.0), pegs=(0, 1), blend_from_model_file=None,
     ):
         super().__init__(env)
 
@@ -69,6 +69,18 @@ class ActuatorModelWrapper(Wrapper):
         if model_file is None:
             model_file = self.model_file
         self.model.load_state_dict(torch.load(model_file, map_location=device))
+        # Actuator blend (env.hardware_schedule.actuator_from, 2026-10-18): a second network (the hardware the run
+        # starts on) whose prediction is mixed with this one's, realized = (1 - w) * model + w * model_from, with
+        # w = blend_from_weight set by HardwareScheduleWrapper (1 -> 0 over the ramp). Both networks read the same
+        # command history and the same measured peg velocities (the blended motion), so no extra buffers are kept.
+        # w <= 0 is exactly this model and w >= 1 exactly model_from. Without blend_from_model_file: unchanged.
+        self.model_from = None
+        self.blend_from_weight = 0.0
+        if blend_from_model_file is not None:
+            self.model_from = ActuatorNetwork(input_dim, output_dim, hidden_dim=self.hidden_dim).to(device)
+            self.model_from.load_state_dict(torch.load(blend_from_model_file, map_location=device))
+            self.model_from.eval()
+            self.blend_from_weight = 1.0  # start on the start hardware until the schedule sets the weight
         self.command_buffer_1 = torch.zeros(num_envs, 2 * self.num_history_steps, dtype=torch.float32).to(device)
         self.command_buffer_2 = torch.zeros(num_envs, 2 * self.num_history_steps, dtype=torch.float32).to(device)
         if self.include_states:
@@ -82,6 +94,20 @@ class ActuatorModelWrapper(Wrapper):
             self.position_opponent = torch.zeros(num_envs, 2, dtype=torch.float32).to(device)
 
         self.model.eval()
+
+    def set_blend_from_weight(self, weight):
+        """Weight of the start-hardware network ``model_from`` (0 = this model only, 1 = model_from only)."""
+        if self.model_from is None:
+            raise ValueError("ActuatorModelWrapper: no blend_from_model_file loaded, cannot blend")
+        self.blend_from_weight = min(max(float(weight), 0.0), 1.0)
+
+    def _predict(self, commands, states):
+        w = self.blend_from_weight
+        if self.model_from is None or w <= 0.0:
+            return self.model(commands, states)
+        if w >= 1.0:
+            return self.model_from(commands, states)
+        return (1.0 - w) * self.model(commands, states) + w * self.model_from(commands, states)
 
     def reset(self, *args, **kwargs):
         obs, info = self.env.reset(*args, **kwargs)
@@ -130,9 +156,9 @@ class ActuatorModelWrapper(Wrapper):
         # In place, as before: the caller's tensor (VelocityScaleWrapper's v_cmd) receives the model outputs.
         with torch.no_grad():
             if self._peg1:
-                actions_1 = self.model(self.command_buffer_1, states_input_1)
+                actions_1 = self._predict(self.command_buffer_1, states_input_1)
             if self._peg2:
-                actions_2 = self.model(self.command_buffer_2, states_input_2)
+                actions_2 = self._predict(self.command_buffer_2, states_input_2)
 
         if self._peg1:
             actions[:, :2] = actions_1

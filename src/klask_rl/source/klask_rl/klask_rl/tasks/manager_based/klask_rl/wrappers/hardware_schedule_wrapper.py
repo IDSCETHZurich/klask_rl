@@ -8,6 +8,7 @@ Config (``env.hardware_schedule``; absent or ``enable: false`` = constant hardwa
       steps: [10_404_928, 11_404_928]   # absolute env steps (the trainer's step counter, as in checkpoint names)
       max_velocity: [0.4, 1.4]          # [m/s] per axis: start value (until steps[0]) -> end value (from steps[1])
       max_acceleration: [10.0, 35.0]    # [m/s^2]
+      actuator_from: null               # optional (2026-10-18): learned actuator checkpoint of the start hardware
 
 Linear in between, held at the end values afterwards and at the start values before ``steps[0]``. The end values must
 equal ``env.max_velocity`` / ``env.max_acceleration`` (checked by :meth:`HardwareSchedule.from_config`), so the saved
@@ -19,8 +20,12 @@ What follows the schedule (set before every env step and reset):
     ``a * step_dt``, for both pegs (self-play: both seats always share the hardware);
   - ``KlaskRlCollisionAvoidanceWrapper.set_max_vel(v)``: the boundary deceleration ramp ``v / decel_distance * d``.
 
-Not scheduled: the actuator stage (learned v1 ``actuator_model`` or the parametric ``actuator_lag``) is whatever the
-env block enables, from the first step.
+  - with ``actuator_from`` (needs ``env.actuator_model.enable``): ``ActuatorModelWrapper.set_blend_from_weight(1 - p)``,
+    so the realized peg velocity blends from the ``actuator_from`` network (start) to ``env.actuator_model.checkpoint``
+    (end, what evaluations and tournaments read) with the same progress ``p`` as the speed limits.
+
+Otherwise not scheduled: the actuator stage (learned ``actuator_model`` or the parametric ``actuator_lag``) is whatever
+the env block enables, from the first step.
 
 The current step comes from ``step_fn`` when bound (train_dreamer binds the trainer's step, so a resumed run continues
 the schedule at its checkpoint step), otherwise from the wrapper's own counter (``num_envs`` per step, the convention
@@ -45,7 +50,7 @@ def _pair(value, name):
 class HardwareSchedule:
     """Step -> (max_velocity, max_acceleration): linear between ``steps[0]`` and ``steps[1]``, constant outside."""
 
-    def __init__(self, steps, max_velocity, max_acceleration):
+    def __init__(self, steps, max_velocity, max_acceleration, actuator_from=None):
         try:
             start, end = (int(float(s)) for s in steps)
         except (TypeError, ValueError) as exc:
@@ -55,6 +60,7 @@ class HardwareSchedule:
         self.start_step, self.end_step = start, end
         self.max_velocity = _pair(max_velocity, "max_velocity")
         self.max_acceleration = _pair(max_acceleration, "max_acceleration")
+        self.actuator_from = str(actuator_from) if actuator_from else None
 
     @classmethod
     def from_config(cls, cfg, final_max_velocity, final_max_acceleration):
@@ -66,7 +72,7 @@ class HardwareSchedule:
             return None
         if final_max_acceleration is None:
             raise ValueError("hardware_schedule needs env.max_acceleration (the rate cap it schedules)")
-        schedule = cls(get("steps"), get("max_velocity"), get("max_acceleration"))
+        schedule = cls(get("steps"), get("max_velocity"), get("max_acceleration"), get("actuator_from", None))
         for name, (_, end), final in (
             ("max_velocity", schedule.max_velocity, final_max_velocity),
             ("max_acceleration", schedule.max_acceleration, final_max_acceleration),
@@ -94,8 +100,9 @@ class HardwareSchedule:
 
     def describe(self) -> str:
         (v0, v1), (a0, a1) = self.max_velocity, self.max_acceleration
+        blend = f", actuator blend from {self.actuator_from} to env.actuator_model" if self.actuator_from else ""
         return (
-            f"max_velocity {v0:g} -> {v1:g} m/s, max_acceleration {a0:g} -> {a1:g} m/s^2, linear over env steps "
+            f"max_velocity {v0:g} -> {v1:g} m/s, max_acceleration {a0:g} -> {a1:g} m/s^2{blend}, linear over env steps "
             f"[{self.start_step:,}, {self.end_step:,}], constant outside"
         )
 
@@ -105,13 +112,18 @@ class HardwareScheduleWrapper(Wrapper):
 
     PRINT_EVERY = 0.05  # console line at every 5% of the ramp
 
-    def __init__(self, env, schedule: HardwareSchedule, velocity_wrapper, collision_wrapper=None, step=0):
+    def __init__(
+        self, env, schedule: HardwareSchedule, velocity_wrapper, collision_wrapper=None, step=0, actuator_wrapper=None
+    ):
         super().__init__(env)
         if not getattr(velocity_wrapper, "_rate_limit_active", False):
             raise ValueError("HardwareScheduleWrapper schedules the rate cap: VelocityScaleWrapper needs max_acceleration")
+        if schedule.actuator_from and getattr(actuator_wrapper, "model_from", None) is None:
+            raise ValueError("hardware_schedule.actuator_from needs an ActuatorModelWrapper built with blend_from_model_file")
         self.schedule = schedule
         self._velocity = velocity_wrapper
         self._collision = collision_wrapper
+        self._actuator = actuator_wrapper if schedule.actuator_from else None
         self._num_envs = int(env.unwrapped.num_envs)
         self._step = int(step)
         self.step_fn = None
@@ -147,18 +159,22 @@ class HardwareScheduleWrapper(Wrapper):
         if self._collision is not None:
             self._collision.set_max_vel(v)
         p = self.schedule.progress(step)
+        if self._actuator is not None:
+            self._actuator.set_blend_from_weight(1.0 - p)
         self.current = {
             "step": step,
             "progress": p,
             "max_velocity": v,
             "max_acceleration": a,
             "collision_avoidance_max_vel": None if self._collision is None else float(self._collision.MAX_VEL),
+            **({"actuator_blend": p} if self._actuator is not None else {}),
         }
         mark = int(p / self.PRINT_EVERY + 1e-9)
         if mark != self._printed:
             self._printed = mark
             print(f"[hardware step {step}] ramp {100 * p:.0f}%: max_velocity {v:.4f} m/s, max_acceleration {a:.3f} m/s^2"
-                  f"{'' if self._collision is None else f', collision avoidance {self._collision.MAX_VEL:.4f} m/s'}",
+                  f"{'' if self._collision is None else f', collision avoidance {self._collision.MAX_VEL:.4f} m/s'}"
+                  f"{'' if self._actuator is None else f', actuator blend {p:.3f} (0 = actuator_from, 1 = actuator_model)'}",
                   flush=True)
         return self.current
 
@@ -175,4 +191,6 @@ class HardwareScheduleWrapper(Wrapper):
             self._logger.scalar("hardware/ramp_progress", cur["progress"])
             if cur["collision_avoidance_max_vel"] is not None:
                 self._logger.scalar("hardware/collision_avoidance_max_vel", cur["collision_avoidance_max_vel"])
+            if "actuator_blend" in cur:
+                self._logger.scalar("hardware/actuator_blend", cur["actuator_blend"])
         return self.env.step(actions, *args, **kwargs)

@@ -1,0 +1,31 @@
+# Watching only (self-play games of the 5-bar fine-tune to watch): r2_pfsp_v2/ft_5bar_dynbp at its
+# end checkpoint 2,500,000 (exact_dynbp_s0 at 2M fine-tuned 500k steps onto the 5-bar: joint ramp of the speed limits
+# 0.4 -> 0.7 m/s, 10 -> 15 m/s^2 and of the actuator response v1 -> 5-bar seed 4 over the first 200k steps). Both seats
+# on the run's own (end) training hardware (from_agent: 0.7 m/s, 15 m/s^2, 5-bar actuator network). 10 games (5 per
+# board side), num_envs 10 so every env plays exactly one game (quota 1), 30 s games (time_out on), reachable starts,
+# states recorded for scripts/experiments/render_recorded_games.py. Exact opponent command, aligned timing.
+# Run with run_scripts/watch_ft_5bar_dynbp.sh (code-copy PYTHONPATH, wall-clock limit, rendering).
+hardware: {from_agent: R2-5bar-dynbp-A}
+games: 10
+num_envs: 10
+episode_length_s: 30.0
+ball_reset_min_abs_y: 0.03
+seed: 7
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  # Environment-config provider required by run_tournament.py (same sprite env as the evaluations); not played.
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/opponent_switch_4m/drssm/checkpoint_4000000.pt
+    config: logs/dreamer/training/opponent_switch_4m/drssm/.hydra/config.yaml
+  R2-5bar-dynbp-A:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_5bar_dynbp/checkpoint_2500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_5bar_dynbp/.hydra/config.yaml
+  R2-5bar-dynbp-B:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_5bar_dynbp/checkpoint_2500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_5bar_dynbp/.hydra/config.yaml
+matches:
+  - {id: watch_ft_5bar_dynbp_selfplay, a: R2-5bar-dynbp-A, b: R2-5bar-dynbp-B, condition: exact, primary: false, action_timing: aligned, agent_conditions: {R2-5bar-dynbp-A: exact, R2-5bar-dynbp-B: exact}, record_states: true}

@@ -369,8 +369,9 @@ def _make_env(
       1. OpponentActionWrapper (ego → world frame; negates opponent dims)
       2. ActuatorModelWrapper (if config.actuator_model.enable — expects m/s)
       3. VelocityScaleWrapper (scales [-1, 1] → m/s; action manager _scale = 1.0)
-      3a. HardwareScheduleWrapper (if config.hardware_schedule.enable — sets the velocity scale, the rate cap and
-          the collision avoidance's speed from the step; hardware_schedule_wrapper.py)
+      3a. HardwareScheduleWrapper (if config.hardware_schedule.enable — sets the velocity scale, the rate cap,
+          the collision avoidance's speed and, with actuator_from, the actuator blend from the step;
+          hardware_schedule_wrapper.py)
       4. InitializationWrapper
       5. CurriculumWrapper (if config.rewards)
       6. Opponent wrapper (emits opponent action in [-1, 1]):
@@ -559,6 +560,15 @@ def _make_env(
     # --- 2. Actuator model wrapper (expects m/s commands) ---
     actuator_cfg = getattr(config, "actuator_model", None)
     lag_cfg = getattr(config, "actuator_lag", None)
+    # env.hardware_schedule.actuator_from: the actuator network of the start hardware, blended into
+    # env.actuator_model.checkpoint over the schedule's ramp (the schedule wrapper below sets the weight).
+    _hw_cfg = getattr(config, "hardware_schedule", None)
+    if OmegaConf.is_config(_hw_cfg):
+        _hw_cfg = OmegaConf.to_container(_hw_cfg, resolve=True)
+    _actuator_from = (_hw_cfg or {}).get("actuator_from") if bool((_hw_cfg or {}).get("enable", False)) else None
+    actuator_wrapper = None
+    if _actuator_from and not (actuator_cfg is not None and actuator_cfg.enable):
+        raise ValueError("hardware_schedule.actuator_from needs env.actuator_model.enable (the end-hardware network)")
     if actuator_cfg is not None and actuator_cfg.enable:
         if lag_cfg is not None and lag_cfg.enable:
             raise ValueError("actuator_model and actuator_lag are alternatives; enable only one")
@@ -567,7 +577,9 @@ def _make_env(
             model_file=actuator_cfg.checkpoint,
             obs_vel_unit=_obs_units.get("vel", 1.0),
             obs_pos_unit=_obs_units.get("pos", (1.0, 1.0)),
+            blend_from_model_file=_actuator_from or None,
         )
+        actuator_wrapper = isaac_env
     elif lag_cfg is not None and lag_cfg.enable:
         # Parametric surrogate (dead time + first-order lag) for hardware without a fitted model.
         from klask_rl.tasks.manager_based.klask_rl.actuator_model.actuator_lag import ActuatorLagWrapper
@@ -592,18 +604,16 @@ def _make_env(
     # --- 2a'. Hardware-speed curriculum (env.hardware_schedule, off when absent) ---
     # The velocity scale, the rate cap and the collision avoidance's speed follow the step (both seats share them).
     _hw_schedule_wrapper = None
-    _hw_cfg = getattr(config, "hardware_schedule", None)
-    if OmegaConf.is_config(_hw_cfg):
-        _hw_cfg = OmegaConf.to_container(_hw_cfg, resolve=True)
     hw_schedule = HardwareSchedule.from_config(
         _hw_cfg, float(max_velocity), None if max_acceleration is None else float(max_acceleration)
     )
     if hw_schedule is not None:
-        if actuator_cfg is not None and actuator_cfg.enable:
-            print("WARNING: hardware_schedule with the learned v1 actuator model (fitted on the v1 table only)")
+        if actuator_cfg is not None and actuator_cfg.enable and not hw_schedule.actuator_from:
+            print(f"WARNING: hardware_schedule with one learned actuator model from the first step ({actuator_cfg.checkpoint})")
         velocity_wrapper = isaac_env
         isaac_env = HardwareScheduleWrapper(
-            velocity_wrapper, hw_schedule, velocity_wrapper=velocity_wrapper, collision_wrapper=ca_wrapper
+            velocity_wrapper, hw_schedule, velocity_wrapper=velocity_wrapper, collision_wrapper=ca_wrapper,
+            actuator_wrapper=actuator_wrapper,
         )
         _hw_schedule_wrapper = isaac_env
 
