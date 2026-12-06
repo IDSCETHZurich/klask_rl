@@ -1,0 +1,31 @@
+# Watching only (videos of the fine-tune against itself): r2_pfsp_v2/ft_enc_delay_dynbp at its end
+# checkpoint 3,000,000 against itself, both seats on the run's own training hardware (from_agent: 0.7 m/s, 15 m/s^2,
+# encoder 5-bar actuator network) and with its 1-2 step observation delay. No opponent command for either seat (zero:
+# the deployment condition). 10 games (5 per board side), num_envs 10 so every env plays exactly one game, 30 s games,
+# reachable starts, states recorded for scripts/experiments/render_recorded_games.py (the recorded state is what the
+# seats see, i.e. 1-2 steps late). Run with run_scripts/watch_ft_5bar_dynbp.sh CONFIG=... NAME=watch_ft_enc_delay_selfplay.
+hardware: {from_agent: FT-A}
+observation_delay: {min_steps: 1, max_steps: 2}
+games: 10
+num_envs: 10
+episode_length_s: 30.0
+ball_reset_min_abs_y: 0.03
+seed: 7
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  # Environment-config provider required by run_tournament.py (same sprite env as the evaluations); not played.
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/opponent_switch_4m/drssm/checkpoint_4000000.pt
+    config: logs/dreamer/training/opponent_switch_4m/drssm/.hydra/config.yaml
+  FT-A:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/checkpoint_3000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/.hydra/config.yaml
+  FT-B:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/checkpoint_3000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/.hydra/config.yaml
+matches:
+  - {id: watch_ft_enc_delay_selfplay, a: FT-A, b: FT-B, condition: zero, primary: false, action_timing: aligned, agent_conditions: {FT-A: zero, FT-B: zero}, record_states: true}

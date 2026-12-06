@@ -16,7 +16,10 @@ treats a missing key (``getattr(config, key, None)``):
     max_acceleration      [m/s^2] command rate cap (VelocityScaleWrapper)
     actuator_model        learned v1 actuator model (ActuatorModelWrapper); only on the v1 table
     actuator_lag          parametric dead time + first-order lag (ActuatorLagWrapper); the v2 stand-in
-    collision_avoidance   boundary clipping of the commands (on for both tables)
+    collision_avoidance   boundary clipping of the commands (on for both tables); mode "command" (5-bar sim-to-real
+                          runs, 2026-10-27) brakes the command before the actuator model instead (CommandWallBrakeWrapper)
+    command_timing        rig-like command hold, extra lag and gain (CommandTimingWrapper; 5-bar sim-to-real runs)
+    velocity_limits       "per_axis" (default) or "vector" (speed and step caps on each player's velocity vector)
 
 Everything else (sim_dt, decimation, observations, rewards, ...) still comes from the provider. sim_dt and
 decimation set the control period that the acceleration cap and the lag coefficients use, so they are checked
@@ -45,7 +48,10 @@ raw [-1, 1] action, i.e. in the opponent's command scale (see README: cross-hard
 
 import copy
 
-HARDWARE_KEYS = ("max_velocity", "max_acceleration", "actuator_model", "actuator_lag", "collision_avoidance")
+HARDWARE_KEYS = (
+    "max_velocity", "max_acceleration", "actuator_model", "actuator_lag", "collision_avoidance", "command_timing",
+    "velocity_limits",
+)
 TIMING_KEYS = ("sim_dt", "decimation")
 
 # The v1 table's learned actuator model (the same file every v1 training config names).

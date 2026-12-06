@@ -1,0 +1,38 @@
+# R2 vs V3 seed study, pre-registered readout per seed pair:
+# R2 sSEED vs V3 sSEED at 500k (primary) and 250k, opponent command zeroed for both (the table condition), 100 games
+# per match (two legs of 50, sides swapped), 30 s games, in the study's own environment: the provider entry "D-RSSM" is
+# a study agent (new background, delay, brake k = 15 + after-brake limit, 1.2 m/s, 18.5 m/s^2, lowlatF s0 actuator),
+# both seats on the study hardware (from_agent), camera delay 60/40 over 1-2 steps as in training. CPU run (--device cpu).
+hardware: {from_agent: R2-500k}
+observation_delay: {min_steps: 1, max_steps: 2, step_probs: [0.6, 0.4]}
+games: 100
+num_envs: 50
+episode_length_s: 30.0
+seed: 0
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  # Environment-config provider required by run_tournament.py (here a study agent, so its env holds).
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_vs_v3_5bar/r2_sSEED/checkpoint_500000.pt
+    config: logs/dreamer/training/r2_vs_v3_5bar/r2_sSEED/.hydra/config.yaml
+  R2-500k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_vs_v3_5bar/r2_sSEED/checkpoint_500000.pt
+    config: logs/dreamer/training/r2_vs_v3_5bar/r2_sSEED/.hydra/config.yaml
+  V3-500k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_vs_v3_5bar/v3_sSEED/checkpoint_500000.pt
+    config: logs/dreamer/training/r2_vs_v3_5bar/v3_sSEED/.hydra/config.yaml
+  R2-250k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_vs_v3_5bar/r2_sSEED/checkpoint_250000.pt
+    config: logs/dreamer/training/r2_vs_v3_5bar/r2_sSEED/.hydra/config.yaml
+  V3-250k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_vs_v3_5bar/v3_sSEED/checkpoint_250000.pt
+    config: logs/dreamer/training/r2_vs_v3_5bar/v3_sSEED/.hydra/config.yaml
+matches:
+  - {id: r2_vs_v3_sSEED_500_zero, a: R2-500k, b: V3-500k, condition: zero, primary: true, action_timing: aligned}
+  - {id: r2_vs_v3_sSEED_250_zero, a: R2-250k, b: V3-250k, condition: zero, primary: false, action_timing: aligned}

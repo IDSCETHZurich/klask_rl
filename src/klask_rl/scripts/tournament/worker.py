@@ -39,6 +39,12 @@ def configuration_for_job(plan, job):
     evaluation = remap(plan["evaluation_config"])
     if "per_agent_hardware" in evaluation["env"]:
         seat_environment(evaluation["env"], (job["seat0"], job["seat1"]))
+    # Goal rule of this job (run_tournament `goal_rules`, 2026-11-18): "model" = the fitted goal model decides
+    # (env.goal_model on, mode rule), "stock" = the 19.05 mm circle (env.goal_model off). No goal_rule: the provider env.
+    rule = job.get("goal_rule")
+    if rule is not None:
+        block = dict(plan["goal_rules"]["goal_model"])
+        evaluation["env"]["goal_model"] = {**block, "mode": "rule", "enable": True} if rule == "model" else {**block, "enable": False}
     cfg = OmegaConf.create(evaluation)
     cfg.device = device
     cfg.env.device = device
@@ -177,7 +183,7 @@ def run(args, simulation_app):
                 "numpy_version": np.__version__,
                 "cuda_version": torch.version.cuda,
                 "device": str(device),
-                "device_name": torch.cuda.get_device_name(device),
+                "device_name": torch.cuda.get_device_name(device) if str(device).startswith("cuda") else "cpu",
             },
             extra_arrays={
                 "env_id": env_ids,
@@ -252,10 +258,30 @@ def run(args, simulation_app):
                             # the D-RSSM entry's cfg.env carries the match hardware when the config sets one.
                             train_env = model_cfg.env if name != "D-RSSM" else OmegaConf.load(spec["config"]).env
                             state_units = state_unit_vector(train_env.max_velocity)
+                    # 5-bar sim-to-real runs (2026-10-27): own-state input (encoder copies, with the run's errors)
+                    # and position + velocity actions (4 columns, converted from the exact own-position copies).
+                    # (The D-RSSM entry's cfg.env is the match env; these two keys come unchanged from its training.)
+                    agent_env = model_cfg.get("env") or {}
+                    copies = cfg.env.get("own_state_copies")
+                    own_state_keys, position_velocity, action_dim = None, None, 2
+                    if agent_env.get("own_state_only", False):
+                        own_state_keys = list(copies.encoder["keys"] if copies.get("encoder") else copies.true_keys)
+                        for key in ("policy", "opponent"):
+                            spaces[key] = gym.spaces.Box(-np.inf, np.inf, (4,), dtype=np.float32)
+                    if str(agent_env.get("action_mode", "velocity")) == "position_velocity":
+                        pv = agent_env.get("position_velocity") or {}
+                        position_velocity = {
+                            "keys": list(copies.true_keys),
+                            "max_velocity": float(agent_env.max_velocity),
+                            "kp": float(pv.get("kp", 10.0)),
+                            "box_x": [float(v) for v in pv.get("box_x", (-0.15, 0.15))],
+                            "box_y": [float(v) for v in pv.get("box_y", (-0.20, -0.03))],
+                        }
+                        action_dim = 4
                     model = _load_dreamer_agent(
                         model_cfg,
                         gym.spaces.Dict(spaces),
-                        gym.spaces.Box(-1, 1, (2,), dtype=np.float32),
+                        gym.spaces.Box(-1, 1, (action_dim,), dtype=np.float32),
                         spec["checkpoint"],
                         device,
                     )
@@ -270,6 +296,8 @@ def run(args, simulation_app):
                             job.get("action_timing", "aligned"),
                             state_dim=state_dim,
                             state_units=state_units,
+                            own_state_keys=own_state_keys,
+                            position_velocity=position_velocity,
                         )
                     )
                 else:

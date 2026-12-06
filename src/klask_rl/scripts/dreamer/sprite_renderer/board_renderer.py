@@ -14,6 +14,18 @@ import numpy as np
 
 
 _AUG_AXES = ("brightness", "contrast", "gamma", "color_temp", "saturation", "hue")
+# Image blur (s2r12b, 2026-10-30: rig policy frames are about half as sharp as the sim's). Not part of the precomputed
+# Cartesian product above: a Gaussian blur of the final output image with one sigma per game (in output pixels), drawn
+# by the env from blur_levels() and passed to render(..., blur_sigma=...).
+_EXTRA_AUG_KEYS = ("blur",)
+
+
+def blur_levels(aug_cfg: dict | None) -> np.ndarray:
+    """Blur sigmas [output px] of ``aug_cfg["blur"]`` (np.linspace(range, levels)); [0.0] when absent or disabled."""
+    c = (aug_cfg or {}).get("blur") or {}
+    if not c.get("enabled"):
+        return np.zeros(1)
+    return _axis_levels(c)
 
 
 def _axis_levels(axis_cfg: dict) -> np.ndarray:
@@ -67,13 +79,13 @@ def freeze_aug_cfg(cfg: dict | None):
 
 def _validate_aug_cfg(cfg: dict) -> None:
     """Raise on unknown axis names or malformed entries."""
-    allowed_top = set(_AUG_AXES) | {"hold_per_episode"}
+    allowed_top = set(_AUG_AXES) | set(_EXTRA_AUG_KEYS) | {"hold_per_episode"}
     for k in cfg.keys():
         if k not in allowed_top:
             raise ValueError(
                 f"Unknown augmentation key {k!r}. Allowed: {sorted(allowed_top)}"
             )
-    for axis in _AUG_AXES:
+    for axis in _AUG_AXES + _EXTRA_AUG_KEYS:
         c = cfg.get(axis)
         if c is None:
             continue
@@ -199,6 +211,7 @@ class BoardRenderer:
         board_height_m: float = 0.32,
         target_frame: str = "camera",
         augmentation_cfg: dict | None = None,
+        biscuit_sprite_dir: str | None = None,
     ):
         """Initialise the renderer by loading and precomputing all sprites and data.
 
@@ -259,6 +272,13 @@ class BoardRenderer:
         left_grid = _assign_to_grid(left_raw, left_xs, peg_ys, self._PEG_COLS, self._PEG_ROWS)
         right_grid = _assign_to_grid(right_raw, right_xs, peg_ys, self._PEG_COLS, self._PEG_ROWS)
         ball_grid = _assign_to_grid(ball_raw, ball_xs, ball_ys, self._BALL_COLS, self._BALL_ROWS)
+        # Biscuits (2026-11-18, env.biscuits; off unless biscuit_sprite_dir is given): real crops of a resting biscuit
+        # on the ball's 4 x 3 grid (sysid_biscuit cal_02 / cal_03 / hand_01), drawn below the pegs and the ball.
+        self._has_biscuits = biscuit_sprite_dir is not None
+        if self._has_biscuits:
+            bis_raw = [sp for sp in _load_sprites(biscuit_sprite_dir, "biscuit") if "pair" not in sp["meta"].get("source_image", "")
+                       and sp["meta"].get("object_type", "biscuit") == "biscuit"]
+            biscuit_grid = _assign_to_grid(bis_raw, ball_xs, ball_ys, self._BALL_COLS, self._BALL_ROWS)
 
         # Physical dimensions along image axes (swapped for sim frame due to rotation)
         if self._sim_frame:
@@ -284,11 +304,15 @@ class BoardRenderer:
         left_bgra = _prepare_bgra_grid(left_grid, self._PEG_ROWS, self._PEG_COLS, sx, sy, rotate_ccw=rot)
         right_bgra = _prepare_bgra_grid(right_grid, self._PEG_ROWS, self._PEG_COLS, sx, sy, rotate_ccw=rot)
         ball_bgra = _prepare_bgra_grid(ball_grid, self._BALL_ROWS, self._BALL_COLS, sx, sy, rotate_ccw=rot)
+        if self._has_biscuits:
+            bis_bgra = _prepare_bgra_grid(biscuit_grid, self._BALL_ROWS, self._BALL_COLS, sx, sy, rotate_ccw=rot)
 
         # Variant 0 = identity. Compute it and grab inv_alpha grids for sharing.
         self._left, left_inv_a = _premultiply_bgra_grid(left_bgra)
         self._right, right_inv_a = _premultiply_bgra_grid(right_bgra)
         self._ball, ball_inv_a = _premultiply_bgra_grid(ball_bgra)
+        if self._has_biscuits:
+            self._bis, bis_inv_a = _premultiply_bgra_grid(bis_bgra)
 
         self._canvas_h, self._canvas_w = self._bg.shape[:2]
 
@@ -300,6 +324,7 @@ class BoardRenderer:
         self._left_variants: list[list[list[tuple]]] = [self._left]
         self._right_variants: list[list[list[tuple]]] = [self._right]
         self._ball_variants: list[list[list[tuple]]] = [self._ball]
+        self._bis_variants: list[list[list[tuple]]] = [self._bis] if self._has_biscuits else []
 
         if augmentation_cfg:
             _validate_aug_cfg(augmentation_cfg)
@@ -342,6 +367,9 @@ class BoardRenderer:
                     self._left_variants.append(left_v)
                     self._right_variants.append(right_v)
                     self._ball_variants.append(ball_v)
+                    if self._has_biscuits:
+                        bis_v, _ = _premultiply_bgra_grid(bis_bgra, _transform, shared_inv_alpha=bis_inv_a)
+                        self._bis_variants.append(bis_v)
 
         self._num_variants = len(self._bg_variants)
 
@@ -354,7 +382,8 @@ class BoardRenderer:
     # Public API
     # ------------------------------------------------------------------
 
-    def render(self, left_peg_m, right_peg_m, ball_m, aug_id: int = 0) -> np.ndarray:
+    def render(self, left_peg_m, right_peg_m, ball_m, aug_id: int = 0, blur_sigma: float = 0.0, biscuits_m=None,
+               biscuits_top_m=None) -> np.ndarray:
         """Render a board image for the given object positions.
 
         Parameters
@@ -369,6 +398,13 @@ class BoardRenderer:
             Index into the precomputed augmentation variants. ``0`` is the
             identity (no augmentation). Ignored when ``augmentation_cfg`` was
             not provided.
+        blur_sigma : float
+            Gaussian blur of the output image, sigma in output pixels (0 = none; augmentation ``blur``).
+        biscuits_m : array-like (k, 2) or None
+            Biscuit positions (same frame as the others), drawn first (below pegs and ball). Needs the renderer to be
+            built with ``biscuit_sprite_dir``; None or empty draws nothing (the image is then unchanged).
+        biscuits_top_m : array-like (k, 2) or None
+            Biscuits drawn above the pegs (stuck ones: they ride up the peg, the camera sees them on top of it).
 
         Returns:
         -------
@@ -413,6 +449,9 @@ class BoardRenderer:
         cw = self._canvas_w
         ch = self._canvas_h
 
+        if biscuits_m is not None and len(biscuits_m) and self._has_biscuits:
+            self._draw_biscuits(canvas, biscuits_m, aug_id, m2px_x, m2px_y, cw, ch)
+
         if self._sim_frame:
             # Sim -> rotated-image pixel coords
             _composite(
@@ -431,19 +470,40 @@ class BoardRenderer:
                 cw,
                 ch,
             )
+            if biscuits_top_m is not None and len(biscuits_top_m) and self._has_biscuits:
+                self._draw_biscuits(canvas, biscuits_top_m, aug_id, m2px_x, m2px_y, cw, ch)
             _composite(
                 canvas, ball_variant[biy][bix], (ball_m[0] + half_h) * m2px_x, (half_w - ball_m[1]) * m2px_y, cw, ch
             )
         else:
             _composite(canvas, left_variant[liy][lix], l_cx * m2px_x, l_cy * m2px_y, cw, ch)
             _composite(canvas, right_variant[riy][rix], r_cx * m2px_x, r_cy * m2px_y, cw, ch)
+            if biscuits_top_m is not None and len(biscuits_top_m) and self._has_biscuits:
+                self._draw_biscuits(canvas, biscuits_top_m, aug_id, m2px_x, m2px_y, cw, ch)
             _composite(canvas, ball_variant[biy][bix], b_cx * m2px_x, b_cy * m2px_y, cw, ch)
 
         # Downscale if full-res mode
         if not self._fast_mode:
             canvas = cv2.resize(canvas, self._output_size, interpolation=cv2.INTER_LINEAR)
+        if blur_sigma > 0.0:
+            canvas = cv2.GaussianBlur(canvas, (0, 0), sigmaX=float(blur_sigma), borderType=cv2.BORDER_REFLECT)
 
         return canvas
+
+
+    def _draw_biscuits(self, canvas, biscuits_m, aug_id, m2px_x, m2px_y, cw, ch):
+        """Composite one biscuit sprite (the grid cell of its board position) per position."""
+        bis_variant = self._bis_variants[aug_id]
+        for bxy in biscuits_m:
+            if self._sim_frame:
+                q_cx, q_cy = bxy[1] + self._half_w, bxy[0] + self._half_h
+                px_x, px_y = (bxy[0] + self._half_h) * m2px_x, (self._half_w - bxy[1]) * m2px_y
+            else:
+                q_cx, q_cy = bxy[0], bxy[1]
+                px_x, px_y = q_cx * m2px_x, q_cy * m2px_y
+            qix = int(np.searchsorted(self._ball_bx, q_cx).clip(0, self._BALL_COLS - 1))
+            qiy = int(np.searchsorted(self._ball_by, q_cy).clip(0, self._BALL_ROWS - 1))
+            _composite(canvas, bis_variant[qiy][qix], px_x, px_y, cw, ch)
 
 
 # ======================================================================

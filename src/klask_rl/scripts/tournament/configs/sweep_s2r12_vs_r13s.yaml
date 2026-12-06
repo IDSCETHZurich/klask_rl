@@ -1,0 +1,77 @@
+# Checkpoint sweep of the table fine-tune ft_s2r12_lowlat_dynbp (every 250k steps, about 50 games each): every 250k checkpoint from 4.75M vs the fixed opponent R13s-4.5M
+# (the rig's current favourite, ft_s2r13s at 4.5M). Both seats on the fine-tune's table hardware (from_agent; per-seat vector limits are not supported),
+# camera delay 60/40, no opponent command (zero), 50 games per match (two legs of 25, sides swapped), 30 s games.
+# CPU run (--device cpu). Ranking: win rate (draws half) per checkpoint.
+hardware: {from_agent: S12-7250k}
+observation_delay: {min_steps: 1, max_steps: 2, step_probs: [0.6, 0.4]}
+games: 50
+num_envs: 25
+episode_length_s: 30.0
+seed: 0
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7250000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  R13s-4.5M:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r13s_dynbp/checkpoint_4500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r13s_dynbp/.hydra/config.yaml
+  S12-4750k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_4750000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-5000k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_5000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-5250k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_5250000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-5500k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_5500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-5750k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_5750000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-6000k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_6000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-6250k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_6250000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-6500k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_6500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-6750k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_6750000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-7000k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-7250k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7250000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+matches:
+  - {id: s12_4750k_vs_r13s, a: S12-4750k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_5000k_vs_r13s, a: S12-5000k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_5250k_vs_r13s, a: S12-5250k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_5500k_vs_r13s, a: S12-5500k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_5750k_vs_r13s, a: S12-5750k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_6000k_vs_r13s, a: S12-6000k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_6250k_vs_r13s, a: S12-6250k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_6500k_vs_r13s, a: S12-6500k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_6750k_vs_r13s, a: S12-6750k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_7000k_vs_r13s, a: S12-7000k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_7250k_vs_r13s, a: S12-7250k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}

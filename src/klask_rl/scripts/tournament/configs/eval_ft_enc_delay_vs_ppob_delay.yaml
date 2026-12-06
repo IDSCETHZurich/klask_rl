@@ -1,0 +1,50 @@
+# Deployment fine-tune r2_pfsp_v2/ft_enc_delay_dynbp (exact_dynbp_s0 2M + encoder 5-bar actuator + 1-2 step observation
+# delay + 50% opponent dropout) vs PPO-B: how strong is the fine-tune? WITH the
+# camera latency it trained with: both seats see state and images from 1-2 env steps ago (20-40 ms, drawn per env at
+# every reset; tournament key observation_delay, wrappers/observation_delay_wrapper.py). Each seat on its own agent's
+# hardware (per_agent): the fine-tunes on their training end block (from_agent: 0.7 m/s, 15 m/s^2, encoder 5-bar
+# actuator network), the 2M starting run and PPO-B on v1 (0.4 m/s, 10 m/s^2, v1 actuator network). 200 games per
+# match (two legs of 100, sides swapped), 30 s games, default ball starts, aligned timing (as the 2M run's 0.595 vs
+# PPO-B, r2v2-style protocol). zero = our agent gets no opponent command (the deployment condition: a human gives
+# none); exact = it gets PPO-B's true command. Matches run in the listed order (deployment-relevant first).
+hardware:
+  per_agent:
+    FT-3.0M: {from_agent: FT-3.0M}
+    FT-2.75M: {from_agent: FT-2.75M}
+    Base-2M: v1
+    PPO-B: v1
+observation_delay: {min_steps: 1, max_steps: 2}
+games: 200
+num_envs: 100
+episode_length_s: 30.0
+seed: 0
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  # Environment-config provider required by run_tournament.py (sprite env; its hardware is replaced per seat).
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/opponent_switch_4m/drssm/checkpoint_4000000.pt
+    config: logs/dreamer/training/opponent_switch_4m/drssm/.hydra/config.yaml
+  FT-3.0M:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/checkpoint_3000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/.hydra/config.yaml
+  FT-2.75M:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/checkpoint_2750000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_enc_delay_dynbp/.hydra/config.yaml
+  Base-2M:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/exact_dynbp_s0/checkpoint_2000000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/exact_dynbp_s0/.hydra/config.yaml
+  PPO-B:
+    kind: ppo
+    checkpoint: logs/rl_games/klask/new_agent_from_pretrained/new_AM/export/klask_ppo_nn_v1.1.pth
+    config: logs/rl_games/klask/new_agent_from_pretrained/new_AM/params/agent.yaml
+matches:
+  - {id: ft300_zero_vs_ppob_delay, a: FT-3.0M, b: PPO-B, condition: zero, primary: true, action_timing: aligned}
+  - {id: ft275_zero_vs_ppob_delay, a: FT-2.75M, b: PPO-B, condition: zero, primary: true, action_timing: aligned}
+  - {id: base2m_zero_vs_ppob_delay, a: Base-2M, b: PPO-B, condition: zero, primary: false, action_timing: aligned}
+  - {id: ft300_exact_vs_ppob_delay, a: FT-3.0M, b: PPO-B, condition: exact, primary: false, action_timing: aligned}
+  - {id: base2m_exact_vs_ppob_delay, a: Base-2M, b: PPO-B, condition: exact, primary: false, action_timing: aligned}

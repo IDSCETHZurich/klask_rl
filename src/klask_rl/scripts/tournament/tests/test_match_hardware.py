@@ -59,7 +59,7 @@ def test_v2_preset_values():
 def test_apply_replaces_and_removes_keys():
     v1_env = {"task": "t", "sim_dt": 0.001, "decimation": 20, **copy.deepcopy(PRESETS["v1"])}
     env = apply_hardware(copy.deepcopy(v1_env), PRESETS["v2"])
-    assert {k: env[k] for k in HARDWARE_KEYS} == PRESETS["v2"]
+    assert {k: env[k] for k in HARDWARE_KEYS if k in env} == PRESETS["v2"]
     assert (env["task"], env["sim_dt"], env["decimation"]) == ("t", 0.001, 20)
     back = apply_hardware(copy.deepcopy(env), PRESETS["v1"])
     assert back == v1_env and "actuator_lag" not in back  # the v1 table has no lag entry at all
@@ -207,7 +207,7 @@ def test_v2_match_env_equals_the_v2_training_block(plan_of, setting):
     plan, blockers = plan_of(hardware=setting)
     env = _env(plan)
     trained = training_hardware(OmegaConf.load(DREAMER / "config-sprite-v3-state-1m-v2sim-eff.yaml"))[0]
-    assert {k: env[k] for k in HARDWARE_KEYS} == trained
+    assert {k: env[k] for k in HARDWARE_KEYS if k in env} == trained
     # The v1 actuator checkpoint is neither resolved nor required on v2.
     assert not any("actuator checkpoint" in b for b in blockers)
     assert "sha256" not in env["actuator_model"]
@@ -229,7 +229,7 @@ def test_worker_env_config_carries_the_v2_block_on_every_job(plan_of):
     assert len(plan["jobs"]) == 2
     for job in plan["jobs"]:
         env = OmegaConf.to_container(configuration_for_job(plan, job).env)
-        assert {k: env[k] for k in HARDWARE_KEYS} == PRESETS["v2"]
+        assert {k: env[k] for k in HARDWARE_KEYS if k in env} == PRESETS["v2"]
         assert env["device"] == job["device"] and env["seed"] == job["seed"]
 
 

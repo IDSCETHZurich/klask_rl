@@ -126,24 +126,57 @@ def build_inference_config(resolved: dict) -> dict:
         dist_src = dist_src["cont"]
     actor["dist"] = _filter_to_fields(dist_src, INFERENCE_FIELDS["actor_dist"])
 
-    # Training leaves actor.shape null and lets the env infer it; Klask is 2D continuous.
+    # Training leaves actor.shape null and lets the env infer it: a 2-D velocity command, or
+    # (p_x, p_y, v_x, v_y) with env.action_mode position_velocity (PositionVelocityActionWrapper).
+    action_mode = str(env.get("action_mode", "velocity"))
+    if action_mode not in ("velocity", "position_velocity"):
+        raise ValueError(f"env.action_mode must be velocity or position_velocity, got {action_mode!r}")
     if actor.get("shape") in (None, []):
-        actor["shape"] = [2]
+        actor["shape"] = [4] if action_mode == "position_velocity" else [2]
 
     env_size = env.get("size", [64, 64])
     image_size = int(env_size[0]) if isinstance(env_size, (list, tuple)) else int(env_size)
     max_velocity = float(env.get("max_velocity", 0.6))
-    obs_mode = "image" if encoder["mlp_keys"] == "$^" else "image_and_state"
+    if encoder["mlp_keys"] == "$^":
+        obs_mode = "image"
+    elif env.get("own_state_only", False):
+        # OwnStateObservationWrapper: obs["policy"] = the own peg's [x, y, vx, vy] (the rig: encoders)
+        obs_mode = "image_and_own_state"
+    else:
+        obs_mode = "image_and_state"
 
-    return {
+    out = {
         "image_size": image_size,
         "obs_mode": obs_mode,
         "max_velocity": max_velocity,
+        "action_mode": action_mode,
         "opponent_separation": _parse_opponent_separation(resolved),
         "rssm": rssm,
         "encoder": encoder,
         "actor": actor,
     }
+    # The command envelope the actor trained with (VelocityScaleWrapper; 2026-10-27). velocity_limits "vector": per
+    # player, v = a * max_velocity; if |v| > max_velocity: v *= max_velocity / |v|; dv = v - v_prev; if |dv| >
+    # max_dv_per_step: dv *= max_dv_per_step / |dv|; command = v_prev + dv (v_prev = the previous command, 0 at a game's
+    # start). "per_axis": the same with per-axis clamps (no speed clamp beyond the scale).
+    max_acceleration = env.get("max_acceleration")
+    decimation, sim_dt = env.get("decimation"), env.get("sim_dt")
+    step_dt = float(decimation) * float(sim_dt) if decimation is not None and sim_dt is not None else None
+    out["velocity_limits"] = str(env.get("velocity_limits", "per_axis") or "per_axis")
+    out["max_acceleration"] = None if max_acceleration is None else float(max_acceleration)
+    out["step_dt"] = step_dt
+    out["max_dv_per_step"] = (
+        None if max_acceleration is None or step_dt is None else float(max_acceleration) * step_dt
+    )
+    if action_mode == "position_velocity":
+        # Defaults as in train_dreamer.py (PositionVelocityActionWrapper).
+        pv = env.get("position_velocity") or {}
+        out["position_velocity"] = {
+            "kp": float(pv.get("kp", 10.0)),
+            "box_x": [float(v) for v in pv.get("box_x", (-0.15, 0.15))],
+            "box_y": [float(v) for v in pv.get("box_y", (-0.20, -0.03))],
+        }
+    return out
 
 
 def main():

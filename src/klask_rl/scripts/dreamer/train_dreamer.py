@@ -55,6 +55,7 @@ simulation_app = app_launcher.app
 # =============================================================================
 
 import atexit
+import json
 import faulthandler
 import math
 import shutil
@@ -121,11 +122,17 @@ from klask_rl.tasks.manager_based.klask_rl.wrappers import (
     InitializationWrapper,
     KlaskRlCollisionAvoidanceWrapper,
     KlaskRlRandomOpponentWrapper,
+    CommandTimingWrapper,
+    CommandWallBrakeWrapper,
+    ObservationDelayWrapper,
     OpponentActionWrapper,
+    OwnStateObservationWrapper,
+    PositionVelocityActionWrapper,
     VelocityScaleWrapper,
     configure_domain_randomization,
 )
 from trainer import OnlineTrainer
+import realft_buffer  # realft (2026-11-01): real-table episodes mixed into the training batches (off by default)
 
 
 class EpisodeMetricsWrapper(Wrapper):
@@ -305,6 +312,55 @@ class EventFlagWrapper(Wrapper):
         return obs, rew, terminated, truncated, info
 
 
+class ContactFlagWrapper(Wrapper):
+    """v6 2026-11-19 (env.contact_flag, off by default): adds ``obs[key]`` (B, 2) float = [own, opp]: 1 when the
+    learner's own peg (Peg_1) / the opponent's peg (Peg_2) came within ball r + peg r + ``margin`` (default 3 mm, i.e.
+    17.5 mm: the contact distance of the sim's PegRestitutionRescale and LearnedBallDrag) of the ball centre after ANY
+    physics sub-step of this env step. The 20 ms ``event`` flag tests only the last sub-step (centre < 17 mm) and so
+    misses most fast shots: on run B's self-play it marks 40% of the accepted shots (16% at 1.5 m/s and faster), this
+    flag 99.5-100% (logs/experiments/contactw_20261119). Passive: it reads the scene after every sub-step (a
+    scene.update hook) and latches the flags with the rewards (a reward_manager.compute hook, i.e. before Isaac Lab
+    resets the envs that just ended), as EventFlagWrapper does; physics, RNG streams and all other obs keys are
+    unchanged. True-state time, as ``event`` (the camera delay acts inside this wrapper)."""
+
+    def __init__(self, env, margin: float = 0.003, key: str = "contact"):
+        super().__init__(env)
+        from klask_rl.tasks.manager_based.klask_rl.sim_fidelity import BALL_RADIUS, PEG_RADIUS
+
+        u = self.env.unwrapped
+        self._key = str(key)
+        ball = u.scene["ball"]
+        klask = u.scene["klask"]
+        pegs = [klask.find_bodies(["Peg_1"])[0][0], klask.find_bodies(["Peg_2"])[0][0]]
+        self.contact_dist = float(BALL_RADIUS + PEG_RADIUS + float(margin))
+        self._dmin = torch.full((u.num_envs, 2), float("inf"), device=u.device)
+        self._flag = torch.zeros(u.num_envs, 2, device=u.device)
+        update = u.scene.update
+
+        def update_with_contacts(*a, **k):
+            out = update(*a, **k)
+            d = (klask.data.body_pos_w[:, pegs, 0:2] - ball.data.root_pos_w[:, None, 0:2]).norm(dim=-1)
+            torch.minimum(self._dmin, d, out=self._dmin)
+            return out
+
+        u.scene.update = update_with_contacts
+        rm = u.reward_manager
+        compute = rm.compute
+
+        def compute_with_contacts(dt):
+            reward = compute(dt)
+            self._flag = (self._dmin < self.contact_dist).float()
+            self._dmin.fill_(float("inf"))
+            return reward
+
+        rm.compute = compute_with_contacts
+
+    def step(self, action, *args, **kwargs):
+        obs, rew, terminated, truncated, info = self.env.step(action, *args, **kwargs)
+        obs[self._key] = self._flag.clone()
+        return obs, rew, terminated, truncated, info
+
+
 class EpisodeTagTracker(Wrapper):
     """OR-accumulates per-step boolean signals across each episode.
 
@@ -457,7 +513,7 @@ def _make_env(
 
         aug_dict = OmegaConf.to_container(aug_raw, resolve=True) if OmegaConf.is_config(aug_raw) else dict(aug_raw)
         aug = AugmentationCfg(hold_per_episode=bool(aug_dict.get("hold_per_episode", True)))
-        for axis_name in ("brightness", "contrast", "gamma", "color_temp", "saturation", "hue"):
+        for axis_name in ("brightness", "contrast", "gamma", "color_temp", "saturation", "hue", "blur"):
             block = aug_dict.get(axis_name)
             if not isinstance(block, dict):
                 continue
@@ -471,6 +527,15 @@ def _make_env(
                 ),
             )
         env_cfg.augmentation_cfg = aug
+
+    # Board background image (env.background_path, off by default = median_background.png; 2026-10-28: the rig's
+    # current board capture). A bare file name is looked up in sprite_renderer/assets/background.
+    _bg = getattr(config, "background_path", None)
+    if _bg and hasattr(env_cfg, "background_path"):
+        from klask_rl.tasks.manager_based.klask_rl.klask_rl_env_cfg import resolve_background_path
+
+        env_cfg.background_path = resolve_background_path(str(_bg))
+        print(f"Board background: {env_cfg.background_path}")
 
     # IsaacLab defaults to DLSS which smooths the image significantly
     # so we disable the antialiasing for a more pixelated (and hence more realistic) image.
@@ -500,15 +565,92 @@ def _make_env(
         from isaaclab.managers import TerminationTermCfg as DoneTerm
         from klask_rl.tasks.manager_based.klask_rl.utils_manager_based import ball_stalled
 
-        env_cfg.terminations.ball_stalled = DoneTerm(
-            func=ball_stalled,
-            params={
+        _rule_cfg = getattr(_stall_cfg, "dead_ball_loss", None)
+        if _rule_cfg is not None and bool(getattr(_rule_cfg, "enable", False)):
+            # 2026-11-06 dead-ball rule: at rest for duration_s in a player's half, not in an exempt spot: that player loses, terminal.
+            from klask_rl.assets.robots.klask_params import KLASK_PARAMS as _KPR
+            from klask_rl.tasks.manager_based.klask_rl.utils_manager_based import ball_rest_in_half, ball_rest_timeout
+
+            _hy = getattr(config, "goal_hole_y", None)
+            _rp = {
                 "ball_cfg": SceneEntityCfg("ball"),
                 "min_speed": float(getattr(_stall_cfg, "min_speed", 0.01)),
                 "duration_s": float(getattr(_stall_cfg, "duration_s", 2.0)),
-            },
-            time_out=True,
+                "midline_exempt_m": float(_rule_cfg.midline_exempt_m),
+                "goal_exempt_m": float(_rule_cfg.goal_exempt_m),
+                "goal_y": abs(float(_hy)) if _hy is not None else abs(float(_KPR["player_goal"][1])),
+            }
+            # env.ball_stall.displacement (2026-11-18, off by default): dead = moved < max_m in the last duration_s and no
+            # peg centre within touch_m of the ball centre in that window, instead of the speed test (min_speed).
+            _disp = getattr(_stall_cfg, "displacement", None)
+            if _disp is not None and bool(getattr(_disp, "enable", False)):
+                _rp["disp_m"] = float(getattr(_disp, "max_m", 0.02))
+                _rp["touch_m"] = float(getattr(_disp, "touch_m", 0.0175))
+                print(f"Dead-ball rule by displacement: moved < {_rp['disp_m']} m in {_rp['duration_s']} s, no peg within {_rp['touch_m']} m (centres)")
+            env_cfg.terminations.ball_stalled = DoneTerm(func=ball_rest_timeout, params=dict(_rp), time_out=True)
+            env_cfg.terminations.dead_ball_lost = DoneTerm(func=ball_rest_in_half, params={**_rp, "half_sign": -1.0})
+            env_cfg.terminations.dead_ball_won = DoneTerm(func=ball_rest_in_half, params={**_rp, "half_sign": 1.0})
+            print(f"Dead-ball rule on: {_rp['duration_s']} s below {_rp['min_speed']} m/s, exempt |y| < {_rp['midline_exempt_m']} or within {_rp['goal_exempt_m']} of a hole at y = +-{_rp['goal_y']}")
+        else:
+            env_cfg.terminations.ball_stalled = DoneTerm(
+                func=ball_stalled,
+                params={
+                    "ball_cfg": SceneEntityCfg("ball"),
+                    "min_speed": float(getattr(_stall_cfg, "min_speed", 0.01)),
+                    "duration_s": float(getattr(_stall_cfg, "duration_s", 2.0)),
+                },
+                time_out=True,
+            )
+
+    # Random time limit per episode (env.random_episode_length, off by default; sim-to-real report 2026-10-26 T4:
+    # real rallies last 18-42 s, the sim's games stopped at 10 s). Replaces the fixed time_out term.
+    _rel_cfg = getattr(config, "random_episode_length", None)
+    if _rel_cfg is not None and bool(getattr(_rel_cfg, "enable", False)):
+        from isaaclab.managers import TerminationTermCfg as DoneTerm
+        from klask_rl.tasks.manager_based.klask_rl.utils_manager_based import random_time_out
+
+        _min_s, _max_s = float(_rel_cfg.min_s), float(_rel_cfg.max_s)
+        env_cfg.episode_length_s = max(float(env_cfg.episode_length_s), _max_s)
+        env_cfg.terminations.time_out = DoneTerm(
+            func=random_time_out, params={"min_s": _min_s, "max_s": _max_s}, time_out=True
         )
+        print(f"Random episode length: {_min_s}-{_max_s} s per game (env episode_length_s {env_cfg.episode_length_s})")
+
+    # Goal holes at the real table's position (env.goal_hole_y, off by default; sim-to-real report 2026-10-26 T5b:
+    # the rig's hole centre is 5.5 mm closer to the back wall than the sim's y = 0.17). Every termination and reward
+    # term (and the opponent's reward terms used by trajectory mirroring) that names a hole gets the new one.
+    _hole_y = getattr(config, "goal_hole_y", None)
+    if _hole_y is not None:
+        from klask_rl.assets.robots.klask_params import KLASK_PARAMS as _KP
+        from klask_rl.tasks.manager_based.klask_rl.env_cfg.klask_rl_rewards_cfg import _opponent_reward_terms
+
+        _old = {tuple(_KP["player_goal"]): -1.0, tuple(_KP["opponent_goal"]): 1.0}
+        _moved = []
+        _groups = [("terminations", env_cfg.terminations), ("rewards", getattr(env_cfg, "rewards", None))]
+        _groups.append(("opponent_rewards", _opponent_reward_terms))
+        for _gname, _group in _groups:
+            if _group is None:
+                continue
+            _items = _group.items() if isinstance(_group, dict) else vars(_group).items()
+            for _name, _term in _items:
+                _params = getattr(_term, "params", None)
+                if not isinstance(_params, dict):
+                    continue
+                for _key in ("goal", "own_goal", "other_goal"):
+                    _g = _params.get(_key)
+                    if _g is not None and tuple(_g) in _old:
+                        _params[_key] = (_g[0], _old[tuple(_g)] * float(_hole_y), _g[2])
+                        _moved.append(f"{_gname}.{_name}.{_key}")
+        print(f"Goal holes moved to y = -/+{float(_hole_y)} m in: {', '.join(_moved) or 'NOTHING'}")
+
+    # Sim-fidelity options of the s2r12b fine-tune (2026-10-30; off unless enabled): env.serve_reset (real-table point
+    # starts: pegs stay where the point ended, the ball put down at rest mostly near a wall) and env.ball_physics (wall
+    # restitution/friction and a speed-dependent rolling deceleration fitted to the rig). sim_fidelity.py; evaluation.py
+    # calls the same function.
+    if any(bool(getattr(getattr(config, key, None), "enable", False)) for key in ("serve_reset", "ball_physics")):
+        from klask_rl.tasks.manager_based.klask_rl.sim_fidelity import apply_sim_fidelity_cfg
+
+        apply_sim_fidelity_cfg(env_cfg, config, goal_y=float(_hole_y) if _hole_y is not None else 0.17)
 
     # Configure domain randomization events from YAML BEFORE env construction.
     _dr_cfg_raw = getattr(config, "domain_randomization", None)
@@ -519,8 +661,52 @@ def _make_env(
     )
     configure_domain_randomization(env_cfg, _dr_dict)
 
+    # Sys-ID new recipe (2026-11-18; each off unless enabled, nothing below runs when off):
+    # - env.board_geometry (board_geometry.py): end walls moved to the measured faces (the +y wall sat 6.7 mm too far out);
+    # - env.goal_model (goal_model.py, the 11-17 refit without the hop): goals decided at every physics step from the
+    #   ball's path (dish, drop time, rim deflection) instead of the 19.05 mm circle at the env step.
+    # After the goal-hole move and apply_sim_fidelity_cfg above, so they see the moved holes and the peg limits.
+    _board_cfg = None
+    if bool(getattr(getattr(config, "board_geometry", None), "enable", False)):
+        from klask_rl.tasks.manager_based.klask_rl.board_geometry import apply_board_geometry_cfg
+
+        _board_cfg = apply_board_geometry_cfg(env_cfg, config)
+    _goal_model_cfg = None
+    if bool(getattr(getattr(config, "goal_model", None), "enable", False)):
+        from klask_rl.tasks.manager_based.klask_rl.goal_model import apply_goal_model_cfg
+
+        _goal_model_cfg = apply_goal_model_cfg(env_cfg, config)
+    # Table tilt (env.table_tilt, 2026-11-18, table_tilt.py; off unless enabled): per-episode in-plane gravity on the
+    # ball (through the ball model's force) and on free biscuits.
+    if bool(getattr(getattr(config, "table_tilt", None), "enable", False)):
+        from klask_rl.tasks.manager_based.klask_rl.table_tilt import apply_table_tilt_cfg
+
+        apply_table_tilt_cfg(env_cfg, config)
+
+    # Biscuits (env.biscuits, off by default; biscuits.py): the three
+    # magnetic pieces with the 2-stuck rule, drawn in the policy image, in env.biscuits.fraction of the games.
+    from klask_rl.tasks.manager_based.klask_rl.biscuits import apply_biscuits_cfg, biscuits_block
+
+    if biscuits_block(config) is not None:
+        from klask_rl.tasks.manager_based.klask_rl.env_cfg.klask_rl_rewards_cfg import _opponent_reward_terms as _ort
+
+        _gw = 1000.0
+        _rw_cfg = getattr(config, "rewards", None)
+        if _rw_cfg is not None and getattr(_rw_cfg, "goal_scored", None) is not None:
+            _gw = abs(float(_rw_cfg.goal_scored.weight))
+        apply_biscuits_cfg(env_cfg, config, _ort, hole_y=float(_hole_y) if _hole_y is not None else 0.17,
+                           step_dt=float(env_cfg.sim.dt) * int(env_cfg.decimation), goal_weight=_gw)
+
     # --- Create the base gymnasium env ---
     isaac_env = gym.make(gym_id, cfg=env_cfg, render_mode=render_mode)
+    if _board_cfg is not None:
+        from klask_rl.tasks.manager_based.klask_rl.board_geometry import install_board_geometry
+
+        install_board_geometry(isaac_env.unwrapped, _board_cfg)
+    if _goal_model_cfg is not None:
+        from klask_rl.tasks.manager_based.klask_rl.goal_model import install_goal_model
+
+        install_goal_model(isaac_env.unwrapped, _goal_model_cfg)
 
     # --- 1. Action manager scale = 1.0 (pass-through, m/s in → m/s out) ---
     # Velocity scaling is done by VelocityScaleWrapper below so that the
@@ -546,9 +732,29 @@ def _make_env(
         _div = state_unit_divisors(float(max_velocity))
         assert _div["own_x_vel"] == _div["own_y_vel"]
         _obs_units = {"pos": tuple(_div["own_pos"]), "vel": float(_div["own_x_vel"])}
+    # --- 0'. Magnet-peg backlash (env.magnet_backlash, off by default; s2r12b, rig test 2026-10-30): innermost, in the
+    #         world frame. The commands below it drive a virtual magnet; the simulated peg follows it with a radial dead
+    #         zone, and the own-peg state in the observations becomes the magnet's (wrappers/magnet_backlash_wrapper.py).
+    _mb_cfg = getattr(config, "magnet_backlash", None)
+    if _mb_cfg is not None and bool(getattr(_mb_cfg, "enable", False)):
+        from klask_rl.tasks.manager_based.klask_rl.wrappers import MagnetBacklashWrapper
+
+        isaac_env = MagnetBacklashWrapper(
+            isaac_env,
+            d_range=tuple(float(v) for v in getattr(_mb_cfg, "d_range", (0.0025, 0.0045))),
+            obs_pos_unit=_obs_units.get("pos", (1.0, 1.0)),
+            obs_vel_unit=_obs_units.get("vel", 1.0),
+        )
+
     ca_cfg = getattr(config, "collision_avoidance", None)
     ca_wrapper = None
-    if ca_cfg is not None and getattr(ca_cfg, "enable", False):
+    # env.collision_avoidance.mode: "realized" (default) caps the realised velocity here, innermost, from the true
+    # position; "command" brakes the command before the actuator model like the 5-bar rig (CommandWallBrakeWrapper,
+    # built below; sim-to-real report 2026-10-26, T1).
+    ca_mode = str(getattr(ca_cfg, "mode", "realized")) if ca_cfg is not None else "realized"
+    if ca_mode not in ("realized", "command"):
+        raise ValueError(f"env.collision_avoidance.mode must be 'realized' or 'command', got {ca_mode!r}")
+    if ca_cfg is not None and getattr(ca_cfg, "enable", False) and ca_mode == "realized":
         isaac_env = KlaskRlCollisionAvoidanceWrapper(
             isaac_env, max_vel=float(max_velocity), obs_pos_unit=_obs_units.get("pos", (1.0, 1.0))
         )
@@ -586,12 +792,50 @@ def _make_env(
 
         isaac_env = ActuatorLagWrapper(isaac_env, dead_time_s=lag_cfg.dead_time_s, tau_s=lag_cfg.tau_s)
 
+    # --- 2'. Rig-like command timing and actuator randomisation (env.command_timing, off by default) and the
+    #         command-side wall brake (env.collision_avoidance.mode "command"): both act on the m/s commands in each
+    #         player's own frame, the brake first (outer), then hold/lag/gain (inner), then the actuator model. ---
+    _ct_cfg = getattr(config, "command_timing", None)
+    if _ct_cfg is not None and bool(getattr(_ct_cfg, "enable", False)):
+        isaac_env = CommandTimingWrapper(
+            isaac_env,
+            hold_prob=float(getattr(_ct_cfg, "hold_prob", 0.0)),
+            lag_frac=tuple(float(v) for v in getattr(_ct_cfg, "lag_frac", (0.0, 0.0))),
+            gain=tuple(float(v) for v in getattr(_ct_cfg, "gain", (1.0, 1.0))),
+            spike_prob=float(getattr(_ct_cfg, "spike_prob", 0.0)),
+            spike_frac=float(getattr(_ct_cfg, "spike_frac", 0.5)),
+        )
+    if ca_cfg is not None and getattr(ca_cfg, "enable", False) and ca_mode == "command":
+        isaac_env = CommandWallBrakeWrapper(
+            isaac_env,
+            box_x=tuple(float(v) for v in getattr(ca_cfg, "box_x", (-0.15, 0.15))),
+            box_y=tuple(float(v) for v in getattr(ca_cfg, "box_y", (-0.20, -0.03))),
+            ramp_speed=float(getattr(ca_cfg, "ramp_speed", 0.68)),
+            ramp_distance=float(getattr(ca_cfg, "ramp_distance", 0.0875)),
+            lead_s=float(getattr(ca_cfg, "lead_s", 0.036)),
+            obs_pos_unit=_obs_units.get("pos", (1.0, 1.0)),
+            obs_vel_unit=_obs_units.get("vel", 1.0),
+            pos_offset_mean=tuple(float(v) for v in getattr(ca_cfg, "pos_offset_mean", (0.0, 0.0))),
+            pos_offset_spread=float(getattr(ca_cfg, "pos_offset_spread", 0.0)),
+            after_brake_max_dv=(
+                None if getattr(ca_cfg, "after_brake_max_dv", None) is None else float(ca_cfg.after_brake_max_dv)
+            ),
+            keepout_center=tuple(float(v) for v in getattr(ca_cfg, "keepout_center", (0.0, -0.1765))),
+            keepout_radius=float(getattr(ca_cfg, "keepout_radius", 0.0)),
+            keepout_dt=float(getattr(ca_cfg, "keepout_dt", 0.02)),
+        )
+
     # --- 2a. Velocity scaling: [-1, 1] → [-max_velocity, max_velocity] m/s ---
     # Sits outside the actuator model (so the model sees m/s) and inside
     # the opponent wrappers (so player and opponent actions are scaled
     # together in one pass — both are produced in [-1, 1]).
     max_acceleration = getattr(config, "max_acceleration", None)
     _act_space = isaac_env.unwrapped.single_action_space
+    # env.velocity_limits: "per_axis" (default) or "vector" (speed |v| <= max_velocity and step |dv| <= max_acceleration *
+    # step_dt per player, for the 1.3 m/s / 20 m/s^2 envelope; VelocityScaleWrapper docstring).
+    _vel_limits = str(getattr(config, "velocity_limits", "per_axis"))
+    if _vel_limits not in ("per_axis", "vector"):
+        raise ValueError(f"env.velocity_limits must be 'per_axis' or 'vector', got {_vel_limits!r}")
     isaac_env = VelocityScaleWrapper(
         isaac_env,
         max_velocity=float(max_velocity),
@@ -599,6 +843,7 @@ def _make_env(
         num_envs=int(isaac_env.unwrapped.num_envs),
         action_dim=int(_act_space.shape[0]),
         device=isaac_env.unwrapped.device,
+        vector_limits=_vel_limits == "vector",
     )
 
     # --- 2a'. Hardware-speed curriculum (env.hardware_schedule, off when absent) ---
@@ -633,6 +878,20 @@ def _make_env(
             rewards_dict = OmegaConf.to_container(rewards_cfg, resolve=True)
         else:
             rewards_dict = dict(rewards_cfg)
+        # env.ball_stall.dead_ball_loss.point_reward (2026-11-18; default null = the rewards block's dead_ball_lost/won
+        # weights, today -500/+500 = -/+10 per point): a number p sets them to -/+p per point, "goal" to a goal's size.
+        _dbl = getattr(getattr(config, "ball_stall", None), "dead_ball_loss", None)
+        _dbp = getattr(_dbl, "point_reward", None) if _dbl is not None else None
+        if _dbp is not None and "dead_ball_lost" in rewards_dict and "dead_ball_won" in rewards_dict:
+            _sdt = float(env_cfg.sim.dt) * int(env_cfg.decimation)
+            _w = abs(float(rewards_dict["goal_scored"]["weight"])) if str(_dbp) == "goal" else float(_dbp) / _sdt
+            rewards_dict["dead_ball_lost"] = {"type": "static", "weight": -_w}
+            rewards_dict["dead_ball_won"] = {"type": "static", "weight": _w}
+            print(f"Dead-ball point: {-_w * _sdt:+.1f} / {_w * _sdt:+.1f} per point (weights {-_w:.0f} / {_w:.0f})")
+        _bw = getattr(env_cfg, "biscuit_rule_weight", None)
+        if _bw is not None:  # env.biscuits rule terms (static; their weight is the configured point size)
+            rewards_dict["biscuits_lost"] = {"type": "static", "weight": -float(_bw)}
+            rewards_dict["biscuits_won"] = {"type": "static", "weight": float(_bw)}
         isaac_env = CurriculumWrapper(isaac_env, rewards_dict)
 
     # --- 3b. Opponent reward computation (needed for trajectory mirroring) ---
@@ -642,6 +901,60 @@ def _make_env(
 
         term_mapping = {name: (term.func, term.params) for name, term in _opponent_reward_terms.items()}
         isaac_env = OpponentRewardWrapper(isaac_env, term_mapping)
+
+    # --- 4. Camera latency: both agents see observations (state + images) from a few steps ago; physics, rewards,
+    #        the actuator model and the hardware schedule use the true state (ObservationDelayWrapper, ported from
+    #        branch matias/actuator-encoder 51f0e96; off unless configured) ---
+    # --- 3c. Position + velocity actions (env.action_mode "position_velocity"; default "velocity"):
+    #         the policy's (p, v) per player becomes a velocity command from the TRUE own position (the rig reads it
+    #         from the encoders), so this sits inside the observation delay. ---
+    action_mode = str(getattr(config, "action_mode", "velocity"))
+    if action_mode == "position_velocity":
+        _pv_cfg = getattr(config, "position_velocity", None)
+        isaac_env = PositionVelocityActionWrapper(
+            isaac_env,
+            max_velocity=float(max_velocity),
+            kp=float(getattr(_pv_cfg, "kp", 10.0)) if _pv_cfg is not None else 10.0,
+            box_x=tuple(float(v) for v in getattr(_pv_cfg, "box_x", (-0.15, 0.15))) if _pv_cfg is not None else (-0.15, 0.15),
+            box_y=tuple(float(v) for v in getattr(_pv_cfg, "box_y", (-0.20, -0.03))) if _pv_cfg is not None else (-0.20, -0.03),
+            obs_pos_unit=_obs_units.get("pos", (1.0, 1.0)),
+        )
+    elif action_mode != "velocity":
+        raise ValueError(f"env.action_mode must be 'velocity' or 'position_velocity', got {action_mode!r}")
+
+    # Small random image shifts (env.image_shift, 2026-11-18, image_shift.py; off unless enabled): a training
+    # augmentation, just inside the observation delay so the delayed images are the shifted ones.
+    if bool(getattr(getattr(config, "image_shift", None), "enable", False)):
+        from klask_rl.tasks.manager_based.klask_rl.image_shift import ImageShiftWrapper, image_shift_block
+
+        _is = image_shift_block(config)
+        isaac_env = ImageShiftWrapper(isaac_env, max_px=_is["max_px"], per_step=_is["per_step"], keys=_is["keys"],
+                                      seed=int(getattr(config, "seed", 0) or 0))
+
+    delay_cfg = getattr(config, "observation_delay", None)
+    if delay_cfg is not None and delay_cfg.enable:
+        isaac_env = ObservationDelayWrapper(
+            isaac_env,
+            min_steps=int(delay_cfg.min_steps),
+            max_steps=int(delay_cfg.max_steps),
+            freeze_prob=float(getattr(delay_cfg, "freeze_prob", 0.0)),
+            freeze_steps=int(getattr(delay_cfg, "freeze_steps", 0)),
+            keys=list(delay_cfg.delayed_keys) if getattr(delay_cfg, "delayed_keys", None) else None,
+            step_probs=list(delay_cfg.step_probs) if getattr(delay_cfg, "step_probs", None) else None,
+        )
+
+    # --- 4b. Own peg only in the state observations (env.own_state_only: images + the own peg's
+    #         encoder state, no ball, no opponent). Outside the delay: with delayed_keys = the images only, the
+    #         state stays undelayed like the rig's encoder estimate. ---
+    if bool(getattr(config, "own_state_only", False)):
+        _ose = getattr(config, "own_state_errors", None)  # encoder-like errors (off when absent)
+        isaac_env = OwnStateObservationWrapper(
+            isaac_env,
+            vel_lag_frac=float(getattr(_ose, "vel_lag_frac", 0.0)) if _ose is not None else 0.0,
+            vel_noise_std=float(getattr(_ose, "vel_noise_std", 0.0)) if _ose is not None else 0.0,
+            pos_bias=float(getattr(_ose, "pos_bias", 0.0)) if _ose is not None else 0.0,
+            pos_noise_std=float(getattr(_ose, "pos_noise_std", 0.0)) if _ose is not None else 0.0,
+        )
 
     # --- 5. Opponent wrapper ---
     if self_play:
@@ -674,6 +987,13 @@ def _make_env(
         # --- 5c. Per-step contact flag for the event-anchored replay ---
         if str(getattr(prioritized_cfg, "mode", "tags")) == "events":
             isaac_env = EventFlagWrapper(isaac_env)
+    # --- 5d. (v6) Sub-step peg-ball contact flags [own, opp] (env.contact_flag, off by default) ---
+    _cf = getattr(config, "contact_flag", None)
+    if _cf is not None and bool(getattr(_cf, "enable", False)):
+        isaac_env = ContactFlagWrapper(isaac_env, margin=float(getattr(_cf, "margin", 0.003)),
+                                       key=str(getattr(_cf, "key", "contact")))
+        print(f"env.contact_flag: obs[{isaac_env._key!r}] = [own, opp] peg-ball contact at any physics sub-step "
+              f"(centre distance < {isaac_env.contact_dist * 1000:.1f} mm)", flush=True)
 
     # --- 6. Episode metrics capture ---
     isaac_env = EpisodeMetricsWrapper(isaac_env)
@@ -785,8 +1105,9 @@ def main(config):
         if _schedule_entries:
             if not self_play:
                 raise SystemExit("self_play.schedule requires self_play.enabled: true")
-            if int(getattr(config.trainer, "eval_episode_num", 0)) <= 0:
-                raise SystemExit("self_play.schedule requires trainer.eval_episode_num > 0 (switches run in the eval hook)")
+            if int(getattr(config.trainer, "eval_episode_num", 0)) <= 0 and len(list(_schedule_entries)) > 1:
+                # 2026-11-09: a single-phase schedule (fixed opponent, no switches) needs no eval hook
+                raise SystemExit("self_play.schedule with switches requires trainer.eval_episode_num > 0 (switches run in the eval hook)")
             try:
                 _opp_schedule = parse_schedule(
                     _schedule_entries, config.trainer.eval_every, root=pathlib.Path(_SCRIPT_DIR).parents[1]
@@ -810,6 +1131,22 @@ def main(config):
             # evaluation games.
             print("PFSP: trainer.eval_episode_num 0: opponent rotations every trainer.eval_every steps without evaluation games")
     _pfsp_cfg = dict(sp_cfg.get("pfsp", {}) or {})
+    # 2026-11-19 (biscuit curriculum; each off when absent):
+    # - self_play.pfsp.fade_old {before_step, start, length}: members snapshotted before before_step fade out of the
+    #   opponent draw, weight x max(0, 1 - (step - start) / length) (pfsp_pool.py);
+    # - self_play.pfsp.rotate_every N: a PFSP rotation (window record + opponent draw, as at eval) every N env steps;
+    #   the member state dicts are then cached in memory (self_play.pfsp.cache_members, default true with rotate_every).
+    _pfsp_fade_old = _pfsp_cfg.get("fade_old")
+    _pfsp_rotate_every = _pfsp_cfg.get("rotate_every")
+    _pfsp_rotate_every = None if _pfsp_rotate_every is None else int(float(_pfsp_rotate_every))
+    _pfsp_cache = bool(_pfsp_cfg.get("cache_members", _pfsp_rotate_every is not None))
+    if (_pfsp_fade_old is not None or _pfsp_rotate_every is not None) and _sp_mode != "pfsp":
+        raise SystemExit("self_play.pfsp.fade_old / rotate_every need self_play.mode 'pfsp'")
+    if _pfsp_rotate_every is not None:
+        if _pfsp_rotate_every <= 0:
+            raise SystemExit(f"self_play.pfsp.rotate_every must be > 0, got {_pfsp_rotate_every}")
+        if int(getattr(config.trainer, "eval_episode_num", 0)) > 0:
+            raise SystemExit("self_play.pfsp.rotate_every needs trainer.eval_episode_num 0 (rotations without eval games)")
 
     _prioritized_cfg = getattr(config.buffer, "prioritized", None)
     _use_prioritized = _prioritized_cfg is not None and bool(getattr(_prioritized_cfg, "enable", False))
@@ -882,11 +1219,28 @@ def main(config):
     _ft_expect = None if _ft_cfg is None else getattr(_ft_cfg, "expect_step", None)
     _ft_source = None if _ft_cfg is None else getattr(_ft_cfg, "source", None)
     try:
-        _plan = start_plan(config.logdir, _ft_ckpt, config.init_checkpoint)
+        _plan = start_plan(config.logdir, _ft_ckpt, config.init_checkpoint,
+                           finetune_restore_pool=bool(OmegaConf.select(config, "finetune_from.restore_pool", default=False)),
+                           finetune_restore_scores=bool(OmegaConf.select(config, "finetune_from.restore_scores", default=False)))
     except (ValueError, FileNotFoundError) as exc:
         raise SystemExit(f"Cannot start: {exc}") from exc
     print(f"Run start: {_plan.mode}" + (f" from {_plan.checkpoint}" if _plan.checkpoint is not None else ""))
 
+    # v6 2026-11-19: model.contact_weight needs its contact flags in the replay
+    _cw_raw = OmegaConf.select(config, "model.contact_weight", default=None)
+    if _cw_raw is not None and (bool(_cw_raw.get("enable", False)) or bool(_cw_raw.get("log", False))):
+        _cw_contacts = str(_cw_raw.get("contacts", "own"))
+        if _cw_contacts == "event":
+            if not (_use_prioritized and str(getattr(_prioritized_cfg, "mode", "tags")) == "events"):
+                raise SystemExit("model.contact_weight.contacts 'event' needs buffer.prioritized.mode events")
+        else:
+            if not bool(OmegaConf.select(config, "env.contact_flag.enable", default=False)):
+                raise SystemExit("model.contact_weight (contacts own/either) needs env.contact_flag.enable=true")
+            if str(_cw_raw.get("key", "contact")) != str(OmegaConf.select(config, "env.contact_flag.key",
+                                                                         default="contact")):
+                raise SystemExit("model.contact_weight.key must equal env.contact_flag.key")
+        if bool(OmegaConf.select(config, "realft.enable", default=False)):
+            raise SystemExit("model.contact_weight: real-table rows carry no contact flags (use realft.enable=false)")
     vec_env = _make_env(
         config.env,
         task_name,
@@ -957,10 +1311,43 @@ def main(config):
     OmegaConf.update(config, "buffer.mirror_opp_warm_start", _mirror_opp_ws, force_add=True)
     OmegaConf.update(config, "buffer.aligned_opponent_action", _aligned_opp_action, force_add=True)
 
+    # --- realft (real-table fine-tune, 2026-11-01; realft/FORMAT.md): real_rows rows of every batch come from fixed
+    # real episodes, the sim buffer draws the rest (batch_size - real_rows/2 windows, mirrored). Off by default.
+    _realft_cfg = OmegaConf.select(config, "realft", default=None)
+    _realft = None
+    if _realft_cfg is not None and bool(_realft_cfg.get("enable", False)):
+        _rr = int(_realft_cfg.get("real_rows", 10))
+        _total_rows = _rows  # 2 x batch_size with trajectory mirroring (checked above against micro_batch_size)
+        _per_window = 2 if _mirror else 1
+        if _rr <= 0 or _rr % _per_window or _rr >= _total_rows:
+            raise SystemExit(f"realft.real_rows must be a positive multiple of {_per_window} below {_total_rows}, got {_rr}")
+        _b_sim = _bs - _rr // _per_window
+        OmegaConf.update(config, "buffer.batch_size", _b_sim, force_add=True)
+        _realft = {
+            "real_rows": _rr,
+            "episodes": realft_buffer.RealEpisodes(
+                str(_realft_cfg.get("episodes_dir")),
+                batch_length=int(config.batch_length),
+                terminal_frac=float(_realft_cfg.get("terminal_frac", 0.25)),
+                min_offset=int(_realft_cfg.get("min_offset", 8)),
+                val_fraction=float(_realft_cfg.get("val_fraction", 0.1)),
+                seed=int(_realft_cfg.get("seed", config.seed)),
+                exclude_sources=list(_realft_cfg.get("exclude_sources", None) or []),
+                allow_excluded=bool(_realft_cfg.get("allow_excluded", False)),
+                allow_manifest=_realft_cfg.get("allow_manifest", None),
+                allow_override=list(_realft_cfg.get("allow_override", None) or []),
+                stall_mode=str(_realft_cfg.get("stall_mode", "split")),
+            ),
+            "diag_windows": int(_realft_cfg.get("diag_windows", 8)),
+        }
+        print(f"realft: {_rr} of {_total_rows} rows per batch from real episodes ({_rr / _total_rows:.0%}); sim buffer "
+              f"draws {_b_sim} windows x {_per_window}; real data {json.dumps(_realft['episodes'].summary())}", flush=True)
     if _use_prioritized:
         replay_buffer = PrioritizedBuffer(config.buffer)
     else:
         replay_buffer = Buffer(config.buffer)
+    if _realft is not None:
+        realft_buffer.install(replay_buffer, _realft["episodes"], _realft["real_rows"], _mbs)
 
     print("Create env.")
     # OmegaConf configs are read-only; use a plain object to pass the env through.
@@ -1223,6 +1610,7 @@ def main(config):
     # --- PFSP pool of the learner's own snapshots ---
     _pfsp = None
     _pfsp_state = {"active": LATEST, "last_snapshot": 0}
+    _pfsp_timing = {}  # 2026-11-19 (v4): rotation cost (rotate_every); not in the checkpoint's pfsp_state
 
     def _learner_snapshot():
         return {
@@ -1240,7 +1628,17 @@ def main(config):
             seed=int(config.seed),
             score_mode=str(_pfsp_cfg.get("score_mode", "wdl")),
             selection=str(_pfsp_cfg.get("selection", "weights")),
+            fade_old=_pfsp_fade_old,  # 2026-11-19 (v4): None = off
+            cache=_pfsp_cache,  # 2026-11-19 (v4): False = off
         )
+        if _pfsp.fade_old is not None:
+            _f = _pfsp.fade_old
+            print(f"PFSP fade_old: members snapshotted before step {_f['before_step']:,} fade out of the opponent draw, "
+                  f"weight x max(0, 1 - (step - {_f['start']:,}) / {_f['length']:,}) (0 from step "
+                  f"{_f['start'] + _f['length']:,}); newer members and p_latest unchanged")
+        if _pfsp_rotate_every is not None:
+            print(f"PFSP rotate_every: an opponent rotation every {_pfsp_rotate_every:,} env steps (trainer.eval_every "
+                  f"{int(float(config.trainer.eval_every)):,}); member cache {'on' if _pfsp_cache else 'off'}")
         _pfsp_snapshot_every = int(float(_pfsp_cfg.get("snapshot_every", 250_000)))
         # Optional denser snapshots early on: [[until_step, every], ...], then snapshot_every.
         _pfsp_snapshot_schedule = [(int(float(a)), int(float(b))) for a, b in (_pfsp_cfg.get("snapshot_schedule") or [])]
@@ -1259,6 +1657,10 @@ def main(config):
                 _self_play_wrapper.load_opponent_state(_pfsp.load(_pfsp_state["active"]))
                 agent.sync_imag_opponent_networks()
             print(f"PFSP: restored pool with {len(_pfsp.members)} members, active {_pfsp_state['active']}")
+            if _pfsp.fade_old is not None:
+                _pfsp.set_step(_resume_step)
+                print(f"PFSP fade_old: {sum(1 for m in _pfsp.members if _pfsp.is_old(m))} of {len(_pfsp.members)} "
+                      f"restored members fade; factor at step {_resume_step:,}: {_pfsp.fade_factor():.4f}")
         elif _pfsp_include_initial:
             print(
                 f"PFSP: pool started with the initial weights (member 0, step {_resume_step}) under {logdir / 'pfsp'}"
@@ -1272,6 +1674,7 @@ def main(config):
 
     def _pfsp_record_window(train_step):
         """Attribute the training games since the last rotation to the active opponent."""
+        _pfsp.set_step(train_step)  # 2026-11-19 (v4): the fade reads it (no effect with fade_old off)
         wins, draws, losses = outcome_counts(list(_self_play_wrapper._score_buffer))
         active = _pfsp_state["active"]
         _pfsp.record(active, wins, draws, losses)
@@ -1294,6 +1697,15 @@ def main(config):
             log("pfsp/p_member_min", min(probs))
             log("pfsp/p_member_max", max(probs))
             log("pfsp/members_unplayed", float(sum(1 for m in _pfsp.members if _pfsp.games(m) == 0)))
+            if _pfsp.fade_old is not None:  # 2026-11-19 (v4)
+                _probs = _pfsp.probabilities()
+                log("pfsp/fade_old", _pfsp.fade_factor())
+                log("pfsp/p_old", sum(_probs[m["id"]] for m in _pfsp.members if _pfsp.is_old(m)))
+                log("pfsp/p_latest_eff", _probs[LATEST])
+        if _pfsp_rotate_every is not None and "rotate_ms" in _pfsp_timing:  # 2026-11-19 (v4): the previous rotation
+            log("pfsp/rotate_ms", _pfsp_timing["rotate_ms"])
+            log("pfsp/load_ms", _pfsp_timing["load_ms"])
+            log("pfsp/cached_members", float(_pfsp.cache_info()["members"]))
         _pfsp.save_meta()
 
     def _pfsp_snapshot_interval(train_step):
@@ -1304,17 +1716,23 @@ def main(config):
 
     def _pfsp_rotate(train_step):
         """Snapshot the learner if due, then pick and install the next opponent."""
+        _pfsp.set_step(train_step)  # 2026-11-19 (v4): the fade reads it (no effect with fade_old off)
+        _refill_n = int(OmegaConf.select(config, "trainer.refill_steps", default=0) or 0)
+        if _refill_n > 0 and replay_buffer.count() < _refill_n:
+            _pfsp_state["last_snapshot"] = train_step  # 2026-11-08: no snapshots while refilling (weights unchanged)
         if train_step - _pfsp_state["last_snapshot"] >= _pfsp_snapshot_interval(train_step):
             mid = _pfsp.add(train_step, _learner_snapshot())
             _pfsp_state["last_snapshot"] = train_step
             print(f"[step {train_step}] PFSP: snapshot member {mid}")
         choice = _pfsp.choose()
+        _t_load = time.perf_counter()
         if choice == LATEST:
             _self_play_wrapper.update_opponent(agent)
             _self_play_wrapper._restart_opponent_rssm()
         else:
             _self_play_wrapper.load_opponent_state(_pfsp.load(choice))
         agent.sync_imag_opponent_networks()
+        _pfsp_timing["load_ms"] = (time.perf_counter() - _t_load) * 1000.0
         _self_play_wrapper.set_schedule_phase(choice)
         _self_play_wrapper.reset_scores()
         _pfsp_state["active"] = choice
@@ -1322,7 +1740,79 @@ def main(config):
         print(
             f"[step {train_step}] PFSP: opponent {'latest' if choice == LATEST else f'member {choice}'} "
             f"(p={probs.get(choice, 0):.3f}; pool {len(_pfsp.members)})"
+            + (f"; fade_old {_pfsp.fade_factor():.4f}, p_old "
+               f"{sum(probs[m['id']] for m in _pfsp.members if _pfsp.is_old(m)):.4f}" if _pfsp.fade_old is not None else "")
         )
+
+    # 2026-11-19 (v4): env.biscuits.fraction_schedule (biscuits.py; None = the fixed env.biscuits.fraction). The trainer
+    # binds its step to the env (below, after the trainer exists); every biscuit reset draws at the scheduled share.
+    _bis_sched = None
+    if bool(OmegaConf.select(config, "env.biscuits.enable", default=False)):
+        _bis_raw = OmegaConf.select(config, "env.biscuits.fraction_schedule", default=None)
+        if _bis_raw is not None:
+            from klask_rl.tasks.manager_based.klask_rl.biscuits import fraction_at, parse_fraction_schedule
+
+            _bis_sched = parse_fraction_schedule(OmegaConf.to_container(_bis_raw, resolve=True)
+                                                 if OmegaConf.is_config(_bis_raw) else _bis_raw)
+    _bis_log_state = {"drawn": 0, "active": 0}
+
+    def _biscuit_schedule_log(train_step):
+        """env/biscuit_fraction (the schedule at this step), env/biscuit_fraction_drawn (the share the last reset drew
+        with) and env/biscuit_games_share (games with biscuits / games started since the last log)."""
+        if _bis_sched is None:
+            return
+        logger.scalar("env/biscuit_fraction", fraction_at(_bis_sched, train_step))
+        _sim = getattr(vec_env._env.unwrapped, "biscuit_sim", None)
+        if _sim is None or getattr(_sim.core, "fraction_schedule", None) is None:
+            return
+        core = _sim.core
+        drawn, active = int(core.games_drawn), int(core.games_active.item())
+        n, a = drawn - _bis_log_state["drawn"], active - _bis_log_state["active"]
+        _bis_log_state.update(drawn=drawn, active=active)
+        logger.scalar("env/biscuit_fraction_drawn", core.fraction)
+        logger.scalar("env/biscuit_games_started", float(n))
+        if n > 0:
+            logger.scalar("env/biscuit_games_share", a / n)
+
+    # 2026-11-19 (v5): env.serve_reset.mode mixed_rest (sim_fidelity.reset_mixed_rest; a no-op in every other mode).
+    # Scalars env/rest_start_share (rest starts / point starts since the last log), env/point_starts, env/rest_starts,
+    # env/rest_start_share_total, env/rest_start_fallbacks; and per log one line of <logdir>/rest_starts.jsonl with the
+    # counts and the ball / peg position histograms of the rest starts since the previous line (sum the lines for the
+    # whole run; after a restart the lines go on from new counters).
+    _rest_log_state = {"starts": 0, "rest": 0, "fallbacks": 0, "neg": 0, "pos": 0, "hist_ball": None, "hist_peg": None}
+
+    def _rest_start_log(train_step):
+        info = getattr(vec_env._env.unwrapped, "rest_start_info", None)
+        if info is None:
+            return
+        st = _rest_log_state
+        cur = {"starts": int(info["count_starts"]), "rest": int(info["count_rest"]),
+               "fallbacks": int(info["count_fallbacks"]), "neg": int(info["count_rest_neg"]),
+               "pos": int(info["count_rest_pos"]), "hist_ball": info["hist_ball"].detach().cpu().clone(),
+               "hist_peg": info["hist_peg"].detach().cpu().clone()}
+        d = {k: cur[k] - st[k] if st[k] is not None else cur[k] for k in cur}
+        if d["starts"] > 0:
+            logger.scalar("env/rest_start_share", d["rest"] / d["starts"])
+        logger.scalar("env/point_starts", float(d["starts"]))
+        logger.scalar("env/rest_starts", float(d["rest"]))
+        logger.scalar("env/rest_start_fallbacks", float(cur["fallbacks"]))
+        if cur["starts"] > 0:
+            logger.scalar("env/rest_start_share_total", cur["rest"] / cur["starts"])
+        (_x0, _x1, _nx), (_y0, _y1, _ny) = info["hist_bins"]["x"], info["hist_bins"]["y"]
+        line = {"step": int(train_step), "starts": d["starts"], "rest": d["rest"], "rest_neg_half": d["neg"],
+                "rest_pos_half": d["pos"], "fallbacks": d["fallbacks"], "p": float(info["params"].get("p", 0.0)),
+                "bins": info["hist_bins"], "ball_hist": d["hist_ball"].view(int(_ny), int(_nx)).tolist(),
+                "peg_hist": d["hist_peg"].view(int(_ny), int(_nx)).tolist()}
+        _hold = getattr(vec_env._env.unwrapped, "start_hold", None)  # v5 hold_until_touch: totals since the env start
+        if _hold is not None:
+            line["hold_total"] = {"armed": int(_hold.n_armed), "released_peg": int(_hold.n_release_peg),
+                                  "released_other": int(_hold.n_release_other), "held_now": int(_hold.held.sum())}
+        try:
+            with open(logdir / "rest_starts.jsonl", "a") as _f:
+                _f.write(json.dumps(line) + "\n")
+        except OSError as exc:  # logging must never stop a run
+            print(f"rest_starts.jsonl not written ({type(exc).__name__}: {exc})", flush=True)
+        st.update(cur)
 
     # Subclass OnlineTrainer to hook score-gated opponent updates.
     class KlaskTrainer(OnlineTrainer):
@@ -1387,9 +1877,22 @@ def main(config):
             """With trainer.eval_episode_num 0 (no evaluation games, which cost ~20% extra env steps and cut the
             running training games): the same window bookkeeping and opponent rotation, without the games."""
             if _pfsp is not None:
+                _t_rot = time.perf_counter()
                 _pfsp_record_window(train_step)
+                _biscuit_schedule_log(train_step)  # 2026-11-19 (v4): no-op without env.biscuits.fraction_schedule
+                _rest_start_log(train_step)  # 2026-11-19 (v5): no-op unless env.serve_reset.mode mixed_rest
                 self.logger.write(train_step)
                 _pfsp_rotate(train_step)
+                if _pfsp_rotate_every is not None:  # 2026-11-19 (v4): the cost of one rotation (logged at the next)
+                    _pfsp_timing["rotate_ms"] = (time.perf_counter() - _t_rot) * 1000.0
+                    print(f"[step {train_step}] PFSP rotation: {_pfsp_timing['rotate_ms']:.1f} ms (opponent install "
+                          f"{_pfsp_timing['load_ms']:.1f} ms; {_pfsp.cache_info()['members']} members cached)", flush=True)
+            elif _opp_schedule is None and _self_play_wrapper is not None:
+                # 2026-11-09 fix: score-gated update without eval games (as KlaskTrainer.eval does)
+                updated = _self_play_wrapper.maybe_update_opponent(agent, logger=self.logger, train_step=train_step)
+                if updated:
+                    agent.sync_imag_opponent_networks()
+                self.logger.write(train_step)
 
         def on_episode_end(self, episode_id: int, env_index: int) -> None:
             if not isinstance(self.replay_buffer, PrioritizedBuffer):
@@ -1412,11 +1915,28 @@ def main(config):
 
         def on_log(self) -> None:
             self.logger.scalar("buffer/fill_ratio", self.replay_buffer.count() / int(config.buffer.max_size))
+            _biscuit_schedule_log(self._step)  # 2026-11-19 (v4): no-op without env.biscuits.fraction_schedule
+            _rest_start_log(self._step)  # 2026-11-19 (v5): no-op unless env.serve_reset.mode mixed_rest
             if not isinstance(self.replay_buffer, PrioritizedBuffer):
                 return
             if self.replay_buffer._debug_metrics:
                 for tag, frac in self.replay_buffer.compute_sampled_tag_fractions().items():
                     self.logger.scalar(f"buffer/sampled_frac/{tag}", frac)
+
+    def _realft_log(step, when):
+        """realft diagnostics: world-model losses on fixed real windows (train part and held-out part), real reuse."""
+        if _realft is None:
+            return
+        try:
+            mets = dict(realft_buffer.replay_ratio(replay_buffer))
+            for part in ("train", "val"):
+                mets.update(realft_buffer.wm_diagnostics(agent, _realft["episodes"], part, n=_realft["diag_windows"]))
+            print(f"realft diagnostics ({when}, step {step}): " + json.dumps({k: round(v, 4) for k, v in mets.items()}), flush=True)
+            for k, v in mets.items():
+                logger.scalar(k, v)
+            logger.write(step)
+        except Exception as exc:  # diagnostics must never stop a run
+            print(f"realft diagnostics failed ({type(exc).__name__}: {exc})", flush=True)
 
     def _save_checkpoint(step, final=False):
         """Save a full checkpoint at the given step.
@@ -1474,6 +1994,7 @@ def main(config):
         }
         torch.save(items_to_save, logdir / f"checkpoint_{step}.pt")
         torch.save(items_to_save, logdir / "latest.pt")
+        _realft_log(step, "final" if final else "checkpoint")  # training is paused while checkpoints are saved
         print(f"Checkpoint saved: {str(logdir.absolute())}/checkpoint_{step}.pt + latest.pt")
         # Replay buffer (~60 GB at 5e5 x 128 px x 2 views): every buffer.checkpoint_every
         # steps and at exit, so a resume continues with the same data and priorities.
@@ -1504,6 +2025,11 @@ def main(config):
     _buffer_total_steps = int(float(config.env.steps))
     # Only a resume restores a buffer (its own); a fine-tune starts with an empty one (run_init.buffer_dir_to_restore).
     _buffer_dir = buffer_dir_to_restore(_plan, logdir)
+    _buf_from = OmegaConf.select(config, "finetune_from.buffer_from", default=None)
+    if _plan.mode == "finetune" and _buf_from:  # 2026-11-09: shared refill (stage A) for continuations
+        _buffer_dir = pathlib.Path(str(_buf_from))
+        if not (_buffer_dir / "buffer_metadata.json").exists():
+            raise SystemExit(f"finetune_from.buffer_from {_buffer_dir} holds no saved buffer")
     _buffer_state = {"last_save": _resume_step}
     if _buffer_dir is not None and hasattr(replay_buffer, "load"):
         _t0 = time.time()
@@ -1527,6 +2053,14 @@ def main(config):
         initial_step=_resume_step,
         save_fn=_save_checkpoint,
     )
+    if _pfsp is not None and _pfsp_rotate_every is not None:  # 2026-11-19 (v4)
+        policy_trainer.set_rotate_every(_pfsp_rotate_every)
+        print(f"PFSP rotate_every {_pfsp_rotate_every:,}: rotations from step {policy_trainer._step:,} on this grid "
+              f"(the eval-tick rotation is skipped within {_pfsp_rotate_every:,} steps of the last one)")
+    if _bis_sched is not None:  # 2026-11-19 (v4): every biscuit reset reads the trainer's step
+        vec_env._env.unwrapped.biscuit_step_fn = lambda: policy_trainer._step
+        print(f"Biscuit share schedule bound to the trainer step ({policy_trainer._step:,}): "
+              f"{fraction_at(_bis_sched, policy_trainer._step):.4f} now; points {_bis_sched}")
     if _hw_schedule_wrapper is not None:
         # The schedule reads the trainer's step (absolute env steps, as in checkpoint names; restored on resume).
         _hw_schedule_wrapper.bind_step(lambda: policy_trainer._step)
@@ -1536,6 +2070,7 @@ def main(config):
         # trainer would otherwise evaluate eval_every steps after the resume step).
         policy_trainer._should_eval._last = eval_anchor(_resume_step, config.trainer.eval_every)
 
+    _realft_log(_resume_step, "start")
     exit_code = 0
     try:
         policy_trainer.begin(agent)

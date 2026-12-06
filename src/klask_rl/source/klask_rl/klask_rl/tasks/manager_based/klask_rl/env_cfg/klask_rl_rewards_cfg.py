@@ -10,6 +10,7 @@ from ..utils_manager_based import (
     action_rate_cap_saturation,
     action_smooth_hinge,
     ball_in_goal,
+    dead_ball_reward,
     ball_in_own_half,
     ball_speed,
     ball_stationary,
@@ -109,6 +110,9 @@ def _perspective_reward_terms(
             },
             weight=0.0,
         ),
+        # 2026-11-06 dead-ball rule: ball at rest in my half = lost, in the other half = won (see utils ball_rest_in_half).
+        "dead_ball_lost": RewTerm(func=dead_ball_reward, params={"half_sign": own_half_sign}, weight=0.0),
+        "dead_ball_won": RewTerm(func=dead_ball_reward, params={"half_sign": -own_half_sign}, weight=0.0),
         "distance_player_ball_own_half": RewTerm(
             func=distance_player_ball_own_half,
             params={
@@ -236,6 +240,8 @@ class RewardsCfg:
     opponent_in_goal = _player_reward_terms["opponent_in_goal"]
     goal_scored = _player_reward_terms["goal_scored"]
     goal_conceded = _player_reward_terms["goal_conceded"]
+    dead_ball_lost = _player_reward_terms["dead_ball_lost"]
+    dead_ball_won = _player_reward_terms["dead_ball_won"]
     distance_player_ball_own_half = _player_reward_terms["distance_player_ball_own_half"]
     collision_player_ball_simple = _player_reward_terms["collision_player_ball_simple"]
     distance_ball_opponent_goal = _player_reward_terms["distance_ball_opponent_goal"]

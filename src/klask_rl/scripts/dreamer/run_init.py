@@ -36,7 +36,8 @@ class StartPlan:
     restore_scores: bool  # load the checkpoint's self-play score window
 
 
-def start_plan(logdir, finetune_checkpoint=None, init_checkpoint=None) -> StartPlan:
+def start_plan(logdir, finetune_checkpoint=None, init_checkpoint=None, finetune_restore_pool=False,
+               finetune_restore_scores=False) -> StartPlan:
     logdir = Path(logdir).expanduser()
     if finetune_checkpoint is not None and init_checkpoint is not None:
         raise ValueError("finetune_from.checkpoint and init_checkpoint are alternatives; set only one")
@@ -52,7 +53,8 @@ def start_plan(logdir, finetune_checkpoint=None, init_checkpoint=None) -> StartP
                 f"finetune_from.checkpoint must be a copy inside the logdir {logdir} (the source run's files are not "
                 f"opened by the trainer), got {path}"
             )
-        return StartPlan("finetune", path, restore_buffer=False, restore_pool=False, restore_scores=False)
+        return StartPlan("finetune", path, restore_buffer=False, restore_pool=bool(finetune_restore_pool),
+                         restore_scores=bool(finetune_restore_scores))  # 2026-11-08: optional (refill continuation)
     if init_checkpoint is not None:
         return StartPlan("init", Path(init_checkpoint).expanduser(), False, False, False)
     return StartPlan("scratch", None, False, False, False)

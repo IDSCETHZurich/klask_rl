@@ -22,6 +22,17 @@ automatically (no fixed game threshold); clearly beaten members are rarely drawn
 
 Only metadata (ids, steps, game counts, RNG state) goes into training checkpoints;
 the snapshots themselves are written once.
+
+2026-11-19 (v4, biscuit curriculum; both default off, the pool then behaves exactly as before):
+
+``fade_old={"before_step": B, "start": S, "length": L}``: members snapshotted before env step B get their selection
+weight multiplied by ``max(0, 1 - (step - S) / L)`` (1 before S, 0 from S + L on), the step being the one the trainer
+passes with :meth:`set_step` before every :meth:`choose` / :meth:`probabilities`. Members at or after B and
+``p_latest`` are unchanged. Members are never removed (their ids are list indices); when every member weight is 0 the
+draw returns LATEST. With Thompson sampling the Beta draws are made for every member as before, then faded.
+
+``cache=True`` (:meth:`enable_cache`): :meth:`load` keeps every member state dict it read in memory (CPU), so frequent
+rotations do not reread the ~120 MB files; members whose fade factor reached 0 are dropped from the cache.
 """
 
 from __future__ import annotations
@@ -37,7 +48,7 @@ LATEST = -1
 
 class PFSPPool:
     def __init__(self, root, p_latest=0.5, power=2.0, floor=0.05, prior_games=2.0, seed=0, score_mode="wdl",
-                 selection="weights"):
+                 selection="weights", fade_old=None, cache=False):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.p_latest = float(p_latest)
@@ -55,6 +66,42 @@ class PFSPPool:
         self.members: list[dict] = []
         self.latest = {"wins": 0, "draws": 0, "losses": 0}
         self._rng = random.Random(seed)
+        # 2026-11-19 (v4): fade of the old members (None = off) and the in-memory member cache (None = off)
+        self.fade_old = None if fade_old is None else parse_fade_old(fade_old)
+        self.step = None  # the trainer's env step (set_step), read by the fade
+        self._cache = {} if cache else None
+
+    # -- 2026-11-19 (v4): fade of the old members, member cache ------------------
+    def set_step(self, step) -> None:
+        """The current env step (the fade reads it). Call before choose() and probabilities()."""
+        self.step = int(step)
+        if self._cache is not None and self.fade_old is not None and self.fade_factor() == 0.0:
+            for m in self.members:  # faded out for good: never drawn again
+                if self.is_old(m):
+                    self._cache.pop(m["id"], None)
+
+    def fade_factor(self) -> float:
+        """Weight factor of the old members at the current step: 1 before start, 0 from start + length on."""
+        if self.fade_old is None:
+            return 1.0
+        if self.step is None:
+            raise RuntimeError("PFSP fade_old is on: call set_step(step) before choose() / probabilities()")
+        f = self.fade_old
+        return min(1.0, max(0.0, 1.0 - (self.step - f["start"]) / f["length"]))
+
+    def is_old(self, member: dict) -> bool:
+        return self.fade_old is not None and int(member["step"]) < self.fade_old["before_step"]
+
+    def _faded(self, w: list[float]) -> list[float]:
+        k = self.fade_factor()
+        return [wi * k if self.is_old(m) else wi for m, wi in zip(self.members, w)]
+
+    def enable_cache(self) -> None:
+        if self._cache is None:
+            self._cache = {}
+
+    def cache_info(self) -> dict:
+        return {"members": 0 if self._cache is None else len(self._cache), "on": self._cache is not None}
 
     # -- snapshots ---------------------------------------------------------------
     def add(self, step: int, state: dict) -> int:
@@ -67,6 +114,12 @@ class PFSPPool:
         return mid
 
     def load(self, mid: int) -> dict:
+        if self._cache is not None:  # 2026-11-19 (v4): in-memory copy (load_opponent_state copies, never aliases)
+            state = self._cache.get(mid)
+            if state is None:
+                state = torch.load(self.root / self.members[mid]["file"], map_location="cpu", weights_only=True)
+                self._cache[mid] = state
+            return state
         return torch.load(self.root / self.members[mid]["file"], map_location="cpu", weights_only=True)
 
     # -- results -----------------------------------------------------------------
@@ -100,6 +153,8 @@ class PFSPPool:
         (with its own RNG, so logging does not change the training draws)."""
         if not self.members:
             return {LATEST: 1.0}
+        if self.fade_old is not None:
+            return self._faded_probabilities(samples)
         if self.selection == "thompson":
             rng = random.Random(len(self.members) * 7919 + sum(self.games(m) for m in self.members))
             counts = [0.0] * len(self.members)
@@ -116,10 +171,45 @@ class PFSPPool:
         probs[LATEST] = self.p_latest
         return probs
 
+    def _faded_probabilities(self, samples: int) -> dict[int, float]:
+        """probabilities() with fade_old on: the same estimate (same arithmetic, so a factor of 1 gives the identical
+        numbers) on the faded weights; the members' share of all-zero weight vectors (every member faded out) goes to
+        LATEST, as in choose()."""
+        mass = 1.0
+        if self.selection == "thompson":
+            rng = random.Random(len(self.members) * 7919 + sum(self.games(m) for m in self.members))
+            counts = [0.0] * len(self.members)
+            n_zero = 0
+            for _ in range(samples):
+                w = self._faded(self._thompson_weights(rng))
+                total = sum(w)
+                if total > 0:
+                    for i, wi in enumerate(w):
+                        counts[i] += wi / total
+                else:
+                    n_zero += 1
+            w = counts
+            if n_zero:
+                mass = (samples - n_zero) / samples
+        else:
+            w = self._faded(self.weights())
+        total = sum(w)
+        if total <= 0:
+            probs = {m["id"]: 0.0 for m in self.members}
+            probs[LATEST] = 1.0
+            return probs
+        probs = {m["id"]: (1.0 - self.p_latest) * mass * wi / total for m, wi in zip(self.members, w)}
+        probs[LATEST] = self.p_latest if mass == 1.0 else 1.0 - sum(probs.values())
+        return probs
+
     def choose(self) -> int:
         if not self.members or self._rng.random() < self.p_latest:
             return LATEST
         w = self._thompson_weights(self._rng) if self.selection == "thompson" else self.weights()
+        if self.fade_old is not None:
+            w = self._faded(w)
+            if not any(wi > 0 for wi in w):
+                return LATEST  # every member faded out (and no newer one): the learner's current weights
         return self._rng.choices([m["id"] for m in self.members], weights=w, k=1)[0]
 
     # -- persistence ---------------------------------------------------------------
@@ -150,6 +240,28 @@ class PFSPPool:
         tmp = self.root / "pool.json.tmp"
         tmp.write_text(json.dumps(meta, indent=1))
         tmp.replace(self.root / "pool.json")
+
+
+def parse_fade_old(cfg) -> dict:
+    """{"before_step", "start", "length"} as ints (length > 0); accepts a dict or an OmegaConf node."""
+    try:
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(cfg):
+            cfg = OmegaConf.to_container(cfg, resolve=True)
+    except ImportError:  # pragma: no cover
+        pass
+    cfg = dict(cfg)
+    missing = [k for k in ("before_step", "start", "length") if cfg.get(k) is None]
+    if missing:
+        raise ValueError(f"PFSP fade_old needs before_step, start and length; missing {missing}")
+    extra = sorted(set(cfg) - {"before_step", "start", "length"})
+    if extra:
+        raise ValueError(f"PFSP fade_old: unknown keys {extra}")
+    out = {k: int(float(cfg[k])) for k in ("before_step", "start", "length")}
+    if out["length"] <= 0:
+        raise ValueError(f"PFSP fade_old.length must be > 0, got {out['length']}")
+    return out
 
 
 def _as_rng_state(state):

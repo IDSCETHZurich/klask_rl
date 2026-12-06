@@ -6,6 +6,12 @@ from .klask_rl_opponet_wrappers import (
     KlaskRlRandomOpponentWrapper,
     RlGamesGpuEnvSelfPlay,
 )
+from .magnet_backlash_wrapper import MagnetBacklashWrapper
+from .observation_delay_wrapper import ObservationDelayWrapper
+from .command_timing_wrapper import CommandTimingWrapper
+from .command_wall_brake_wrapper import CommandWallBrakeWrapper
+from .own_state_observation_wrapper import OwnStateObservationWrapper
+from .position_velocity_action_wrapper import PositionVelocityActionWrapper
 from .klask_rl_ovservation_wrappers import (
     ObservationNoiseWrapper,
     OpponentActionWrapper,
@@ -25,6 +31,12 @@ from .utils import configure_domain_randomization, find_wrapper
 from .velocity_scale_wrapper import VelocityScaleWrapper
 
 __all__ = [
+    "MagnetBacklashWrapper",
+    "ObservationDelayWrapper",
+    "CommandTimingWrapper",
+    "CommandWallBrakeWrapper",
+    "OwnStateObservationWrapper",
+    "PositionVelocityActionWrapper",
     "configure_domain_randomization",
     "find_wrapper",
     "ObservationNoiseWrapper",

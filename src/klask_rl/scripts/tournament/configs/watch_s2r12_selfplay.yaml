@@ -1,0 +1,28 @@
+# Watching only (videos of the latest checkpoint against itself): the table
+# fine-tune ft_s2r12_lowlat_dynbp at checkpoint 7,375,008 (export dreamer_r2fts2r12_7375000) against itself, both seats
+# on the run's own hardware (from_agent: 1.2 m/s vector, 18.5 m/s^2 before and after the brake, brake k = 15, lowlatF2
+# actuator) with its 60/40 camera delay; no opponent command for either seat (zero: the table condition). 10 games
+# (5 per board side), num_envs 10, 30 s games, states recorded for render_recorded_games.py (new board background).
+hardware: {from_agent: S12-A}
+observation_delay: {min_steps: 1, max_steps: 2, step_probs: [0.6, 0.4]}
+games: 10
+num_envs: 10
+episode_length_s: 30.0
+seed: 11
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7375008.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-A:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7375008.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  S12-B:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7375008.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+matches:
+  - {id: watch_s2r12_7375k_selfplay, a: S12-A, b: S12-B, condition: zero, primary: false, action_timing: aligned, agent_conditions: {S12-A: zero, S12-B: zero}, record_states: true}

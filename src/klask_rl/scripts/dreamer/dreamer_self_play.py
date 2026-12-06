@@ -87,13 +87,15 @@ class DreamerSelfPlayWrapper(Wrapper):
         self._opponent_action_method = opponent_action_method
 
         # --- Halve the action space (player only) ---
+        # 4 columns = velocity commands (2 per player); 8 = position + velocity actions (PositionVelocityActionWrapper).
         if hasattr(self.env.unwrapped, "single_action_space"):
             original_space = self.env.unwrapped.single_action_space
-            if hasattr(original_space, "shape") and original_space.shape[0] == 4:
+            if hasattr(original_space, "shape") and original_space.shape[0] in (4, 8):
+                half = original_space.shape[0] // 2
                 self.env.unwrapped._klask_original_single_action_space = original_space
                 self.env.unwrapped.single_action_space = gym.spaces.Box(
-                    low=original_space.low[:2],
-                    high=original_space.high[:2],
+                    low=original_space.low[:half],
+                    high=original_space.high[:half],
                     dtype=original_space.dtype,
                 )
 
@@ -423,6 +425,10 @@ class DreamerSelfPlayWrapper(Wrapper):
             "opponent_in_goal": 1.0,
             "goal_conceded": -1.0,
             "player_in_goal": -1.0,
+            "dead_ball_won": 1.0,
+            "dead_ball_lost": -1.0,
+            "biscuits_won": 1.0,  # env.biscuits rule (2026-11-18): the opponent's peg held >= 2 biscuits
+            "biscuits_lost": -1.0,
             "time_out": 0.0,
         }
 

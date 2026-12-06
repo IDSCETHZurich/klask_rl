@@ -82,7 +82,7 @@ def _sprite_camera_params(image_size: int) -> tuple[int, int]:
 _board_renderer_module_cache: dict = {}
 
 
-_AUG_AXES = ("brightness", "contrast", "gamma", "color_temp", "saturation", "hue")
+_AUG_AXES = ("brightness", "contrast", "gamma", "color_temp", "saturation", "hue", "blur")  # blur: not precomputed
 
 
 def _aug_cfg_to_dict(cfg) -> dict | None:
@@ -132,12 +132,18 @@ def _get_renderer(
     cam_w: int,
     cam_h: int,
     augmentation_cfg=None,
+    biscuit_sprite_dir=None,
 ):
-    """Return a cached BoardRenderer (keyed by augmentation_cfg too)."""
+    """Return a cached BoardRenderer (keyed by augmentation_cfg too). biscuit_sprite_dir (env.biscuits on): the renderer
+    also holds the biscuit sprites; None builds exactly the renderer of before."""
     mod = _load_board_renderer_module(sprite_dir)
     aug_dict = _aug_cfg_to_dict(augmentation_cfg)
     aug_key = mod.freeze_aug_cfg(aug_dict)
     key = (sprite_dir, background_path, cam_w, cam_h, aug_key)
+    extra = {}
+    if biscuit_sprite_dir is not None:
+        key = key + (("biscuits", biscuit_sprite_dir),)
+        extra["biscuit_sprite_dir"] = biscuit_sprite_dir
     if key not in _renderer_cache:
         _renderer_cache[key] = mod.BoardRenderer(
             sprite_dir=sprite_dir,
@@ -146,8 +152,21 @@ def _get_renderer(
             fast_mode=False,
             target_frame="sim",
             augmentation_cfg=aug_dict,
+            **extra,
         )
     return _renderer_cache[key]
+
+
+def _biscuits_np(env):
+    """(positions (N, K, 2) np, free (N, K) np, stuck (N, K) np) of the env's biscuits in play, or None when the env has
+    none (env.biscuits off, or before the first reset). Free ones are drawn below the pegs, stuck ones above (they ride
+    up the peg; the camera sees them on top of it)."""
+    sim = getattr(env, "biscuit_sim", None)
+    if sim is None:
+        return None
+    p, vis = sim.core.render_state()
+    stuck = vis & ((sim.core.mode == 1) | (sim.core.mode == 2))
+    return p.cpu().numpy(), (vis & ~stuck).cpu().numpy(), stuck.cpu().numpy()
 
 
 def _get_aug_ids_np(env: ManagerBasedRLEnv, num_variants: int) -> np.ndarray:
@@ -161,6 +180,34 @@ def _get_aug_ids_np(env: ManagerBasedRLEnv, num_variants: int) -> np.ndarray:
     if buf is not None and buf.shape[0] == env.num_envs:
         return buf.cpu().numpy()
     return np.zeros(env.num_envs, dtype=np.int64)
+
+
+def _get_blur_np(env: ManagerBasedRLEnv) -> np.ndarray:
+    """Per-env blur sigma [output px] (augmentation ``blur``, s2r12b): env.sprite_blur_sigma held per episode, a fresh draw
+    per call with hold_per_episode false, zeros when blur is off."""
+    aug_cfg = getattr(env.cfg, "augmentation_cfg", None)
+    levels = _blur_levels(env)
+    if levels is None:
+        return np.zeros(env.num_envs)
+    if not _aug_hold_per_episode(aug_cfg):
+        return levels[np.random.randint(0, len(levels), size=env.num_envs)]
+    buf = getattr(env, "sprite_blur_sigma", None)
+    if buf is not None and buf.shape[0] == env.num_envs:
+        return buf.cpu().numpy()
+    return np.zeros(env.num_envs)
+
+
+def _blur_levels(env: ManagerBasedRLEnv):
+    """np.ndarray of blur sigmas when augmentation.blur is enabled, else None (cached on the env)."""
+    if not hasattr(env, "_sprite_blur_levels"):
+        aug = _aug_cfg_to_dict(getattr(env.cfg, "augmentation_cfg", None))
+        sprite_dir = getattr(env.cfg, "sprite_dir", None)
+        levels = None
+        if aug and sprite_dir is not None and (aug.get("blur") or {}).get("enabled"):
+            levels = _load_board_renderer_module(sprite_dir).blur_levels(aug)
+            print(f"Sprite blur augmentation: sigma levels {levels.tolist()} px, one per game", flush=True)
+        env._sprite_blur_levels = levels
+    return env._sprite_blur_levels
 
 
 def sprite_rendered_image(
@@ -187,8 +234,11 @@ def sprite_rendered_image(
     cfg = env.cfg
     cam_h, cam_w = _sprite_camera_params(min(target_h, target_w))
     aug_cfg = getattr(cfg, "augmentation_cfg", None)
-    renderer = _get_renderer(cfg.sprite_dir, cfg.background_path, cam_w, cam_h, aug_cfg)
+    renderer = _get_renderer(cfg.sprite_dir, cfg.background_path, cam_w, cam_h, aug_cfg,
+                             getattr(cfg, "biscuit_sprite_dir", None))
     aug_ids_np = _get_aug_ids_np(env, renderer.num_variants)
+    blur_np = _get_blur_np(env)
+    bis = _biscuits_np(env)
 
     # Extract positions from scene (sim frame, origin at board centre)
     peg1_pos = body_xy_pos_w(env, peg1_cfg)  # (N, 2) GPU tensor
@@ -209,7 +259,12 @@ def sprite_rendered_image(
     N = env.num_envs
     images_np = np.empty((N, cam_h, cam_w, 3), dtype=np.uint8)
     for i in range(N):
-        bgr = renderer.render(peg1_np[i], peg2_np[i], ball_np[i], aug_id=int(aug_ids_np[i]))
+        if bis is None:
+            bgr = renderer.render(peg1_np[i], peg2_np[i], ball_np[i], aug_id=int(aug_ids_np[i]), blur_sigma=float(blur_np[i]))
+        else:
+            bxy, bst = bis[0][i][bis[1][i]], bis[0][i][bis[2][i]]
+            bgr = renderer.render(peg1_np[i], peg2_np[i], ball_np[i], aug_id=int(aug_ids_np[i]), blur_sigma=float(blur_np[i]),
+                                  biscuits_m=-bxy if rotate else bxy, biscuits_top_m=-bst if rotate else bst)
         cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=images_np[i])
 
     # To GPU tensor and cache for opponent view
@@ -269,9 +324,12 @@ def sprite_rendered_image_parity_player(
     cfg = env.cfg
     cam_h, cam_w = _sprite_camera_params(min(target_h, target_w))
     aug_cfg = getattr(cfg, "augmentation_cfg", None)
-    renderer = _get_renderer(cfg.sprite_dir, cfg.background_path, cam_w, cam_h, aug_cfg)
+    renderer = _get_renderer(cfg.sprite_dir, cfg.background_path, cam_w, cam_h, aug_cfg,
+                             getattr(cfg, "biscuit_sprite_dir", None))
     aug_ids_np = _get_aug_ids_np(env, renderer.num_variants)
+    blur_np = _get_blur_np(env)
     N = env.num_envs
+    bis = _biscuits_np(env)
 
     # Extract positions (env frame, origin at board centre).
     peg1_pos = body_xy_pos_w(env, peg1_cfg)  # Peg_1 — player half, y < 0
@@ -292,10 +350,19 @@ def sprite_rendered_image_parity_player(
     opp_ego_np = np.empty((N, cam_h, cam_w, 3), dtype=np.uint8)
     for i in range(N):
         aug = int(aug_ids_np[i])
-        bgr = renderer.render(p1_np[i], p2_np[i], b_np[i], aug_id=aug)
-        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=natural_np[i])
-        bgr = renderer.render(p1r_np[i], p2r_np[i], br_np[i], aug_id=aug)
-        cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=opp_ego_np[i])
+        sig = float(blur_np[i])
+        if bis is None:
+            bgr = renderer.render(p1_np[i], p2_np[i], b_np[i], aug_id=aug, blur_sigma=sig)
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=natural_np[i])
+            bgr = renderer.render(p1r_np[i], p2r_np[i], br_np[i], aug_id=aug, blur_sigma=sig)
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=opp_ego_np[i])
+        else:  # env.biscuits: biscuits in play (free or stuck) drawn in both views, negated for the opponent's
+            bxy, bst = bis[0][i][bis[1][i]], bis[0][i][bis[2][i]]
+            bgr = renderer.render(p1_np[i], p2_np[i], b_np[i], aug_id=aug, blur_sigma=sig, biscuits_m=bxy, biscuits_top_m=bst)
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=natural_np[i])
+            bgr = renderer.render(p1r_np[i], p2r_np[i], br_np[i], aug_id=aug, blur_sigma=sig, biscuits_m=-bxy,
+                                  biscuits_top_m=-bst)
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=opp_ego_np[i])
 
     natural = torch.from_numpy(natural_np).to(env.device)
     opp_ego = torch.from_numpy(opp_ego_np).to(env.device)
@@ -504,6 +571,15 @@ def reset_sprite_augmentation(
     buf = getattr(env, "sprite_aug_id", None)
     if buf is None or buf.shape[0] != env.num_envs:
         env.sprite_aug_id = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+
+    # Blur (augmentation.blur, s2r12b): one sigma per game, independent of the colour variant.
+    levels = _blur_levels(env)
+    if levels is not None and _aug_hold_per_episode(aug_cfg):
+        sig = getattr(env, "sprite_blur_sigma", None)
+        if sig is None or sig.shape[0] != env.num_envs:
+            env.sprite_blur_sigma = torch.zeros(env.num_envs, dtype=torch.float32, device=env.device)
+        pick = torch.randint(0, len(levels), (len(env_ids),), device=env.device)
+        env.sprite_blur_sigma[env_ids] = torch.as_tensor(levels, dtype=torch.float32, device=env.device)[pick]
 
     if num_variants <= 1:
         env.sprite_aug_id[env_ids] = 0
@@ -952,6 +1028,115 @@ def ball_stalled(
     count = torch.where(still & ~fresh, count + 1, torch.zeros_like(count))
     env._ball_still_steps = count
     return count >= max(1, int(round(float(duration_s) / float(env.step_dt))))
+
+
+def _ball_rest_disp(env, ball_cfg, window: int, disp_m: float, touch_m: float) -> torch.Tensor:
+    """Dead ball by displacement (env.ball_stall.displacement, 2026-11-18): True where, over the last ``window`` env
+    steps of this game, the ball stayed within ``disp_m`` of where it is now and no peg centre came within ``touch_m``
+    of the ball centre. Replaces the speed test: with the table tilt a resting ball creeps above min_speed, so the
+    speed rule almost never fired. Updated once per env step whichever term asks first."""
+    stamp = int(env.common_step_counter)
+    if getattr(env, "_ball_disp_stamp", None) != stamp:
+        pos = root_xy_pos_w(env, ball_cfg)
+        n_env = env.num_envs
+        hist = getattr(env, "_ball_hist", None)
+        if hist is None or hist.shape[0] != n_env or hist.shape[1] != window:
+            hist = pos[:, None, :].repeat(1, window, 1)
+            n = torch.zeros(n_env, dtype=torch.int32, device=env.device)
+            since = torch.zeros(n_env, dtype=torch.int32, device=env.device)
+        else:
+            n, since = env._ball_hist_n, env._ball_since_touch
+        fresh = env.episode_length_buf <= 1
+        hist = torch.where(fresh[:, None, None], pos[:, None, :].expand(-1, window, -1), torch.cat([hist[:, 1:], pos[:, None, :]], 1))
+        n = torch.where(fresh, torch.ones_like(n), (n + 1).clamp(max=window))
+        ids = getattr(env, "_dead_ball_peg_ids", None)
+        if ids is None:
+            klask = env.scene["klask"]
+            ids = [klask.find_bodies(["Peg_1"])[0][0], klask.find_bodies(["Peg_2"])[0][0]]
+            env._dead_ball_peg_ids = ids
+        pegs = env.scene["klask"].data.body_pos_w[:, ids, :2] - env.scene.env_origins[:, None, :2]
+        touch = ((pegs - pos[:, None, :]).norm(dim=-1) < float(touch_m)).any(-1)
+        since = torch.where(fresh | touch, torch.zeros_like(since), (since + 1).clamp(max=window))
+        far = (hist - pos[:, None, :]).norm(dim=-1).max(1).values
+        env._ball_dead = (n >= window) & (since >= window) & (far < float(disp_m))
+        env._ball_hist, env._ball_hist_n, env._ball_since_touch = hist, n, since
+        env._ball_disp_stamp = stamp
+    return env._ball_dead
+
+
+def _ball_rest_update(env, ball_cfg, min_speed: float, duration_s: float, disp_m: float = 0.0,
+                      touch_m: float = 0.0175) -> torch.Tensor:
+    """Dead-ball rule (2026-11-06): the rest counter, updated once per env step whichever term asks first; True = at rest for duration_s.
+    disp_m > 0 (2026-11-18): the displacement test of _ball_rest_disp instead of the speed test."""
+    if float(disp_m) > 0.0:
+        return _ball_rest_disp(env, ball_cfg, max(1, int(round(float(duration_s) / float(env.step_dt)))), disp_m, touch_m)
+    stamp = int(env.common_step_counter)
+    if getattr(env, "_ball_rest_stamp", None) != stamp:
+        still = ball_speed(env, ball_cfg) < min_speed
+        count = getattr(env, "_ball_still_steps", None)
+        if count is None or count.shape[0] != env.num_envs:
+            count = torch.zeros(env.num_envs, dtype=torch.int32, device=env.device)
+        fresh = env.episode_length_buf <= 1
+        env._ball_still_steps = torch.where(still & ~fresh, count + 1, torch.zeros_like(count))
+        env._ball_rest_stamp = stamp
+    return env._ball_still_steps >= max(1, int(round(float(duration_s) / float(env.step_dt))))
+
+
+def _ball_rest_exempt(env, ball_cfg, midline_exempt_m: float, goal_exempt_m: float, goal_y: float) -> torch.Tensor:
+    """True where neither player can fairly be blamed: the strip along the midline, or close to the hole of the half the ball is in."""
+    ball = env.scene[ball_cfg.name]
+    xy = ball.data.root_pos_w[:, :2] - env.scene.env_origins[:, :2]
+    near_mid = xy[:, 1].abs() < midline_exempt_m
+    near_goal = torch.hypot(xy[:, 0], xy[:, 1].abs() - abs(float(goal_y))) < goal_exempt_m
+    return near_mid | near_goal
+
+
+def ball_rest_timeout(env, ball_cfg, min_speed: float = 0.01, duration_s: float = 2.0, midline_exempt_m: float = 0.015,
+                      goal_exempt_m: float = 0.06, goal_y: float = 0.17, disp_m: float = 0.0,
+                      touch_m: float = 0.0175) -> torch.Tensor:
+    """Ball at rest in an exempt spot: ends the game as a time-out, no reward, not terminal (the old ball_stall)."""
+    rest = _ball_rest_update(env, ball_cfg, min_speed, duration_s, disp_m, touch_m)
+    return rest & _ball_rest_exempt(env, ball_cfg, midline_exempt_m, goal_exempt_m, goal_y)
+
+
+def ball_rest_in_half(env, ball_cfg, half_sign: float, min_speed: float = 0.01, duration_s: float = 2.0, midline_exempt_m: float = 0.015,
+                      goal_exempt_m: float = 0.06, goal_y: float = 0.17, disp_m: float = 0.0,
+                      touch_m: float = 0.0175) -> torch.Tensor:
+    """Ball at rest for duration_s in the half with y * half_sign > 0, not in an exempt spot. The player of that half loses (terminal).
+    The half is taken from the ball's position now (the end of the window)."""
+    rest = _ball_rest_update(env, ball_cfg, min_speed, duration_s, disp_m, touch_m)
+    ball = env.scene[ball_cfg.name]
+    y = ball.data.root_pos_w[:, 1] - env.scene.env_origins[:, 1]
+    return rest & ~_ball_rest_exempt(env, ball_cfg, midline_exempt_m, goal_exempt_m, goal_y) & (y * float(half_sign) > 0)
+
+
+def dead_ball_reward(env, half_sign: float) -> torch.Tensor:
+    """1 where the termination term for that half fired this step (termination runs before reward in the env step), else 0."""
+    term = "dead_ball_lost" if float(half_sign) < 0 else "dead_ball_won"
+    tm = env.termination_manager
+    if term not in tm.active_terms:
+        return torch.zeros(env.num_envs, device=env.device)
+    return tm.get_term(term).float()
+
+
+def random_time_out(env: ManagerBasedRLEnv, min_s: float = 10.0, max_s: float = 40.0) -> torch.Tensor:
+    """Time limit drawn per episode, uniformly in [min_s, max_s] seconds (env.random_episode_length, 2026-10-27).
+
+    The real rallies on the 5-bar rig last 18-42 s while the sim's games stopped at 10 s (sim-to-real report
+    2026-10-26, T4). The per-env limit lives on the env and is redrawn with every episode
+    (``episode_length_buf <= 1``), as ``ball_stalled``'s counter; set the env's episode_length_s to at least max_s.
+    """
+    lo = max(1, int(round(float(min_s) / float(env.step_dt))))
+    hi = max(lo, int(round(float(max_s) / float(env.step_dt))))
+    limit = getattr(env, "_random_episode_limit", None)
+    if limit is None or limit.shape[0] != env.num_envs:
+        limit = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+    draw = (env.episode_length_buf <= 1) | (limit == 0)
+    if draw.any():
+        limit = limit.clone()
+        limit[draw] = torch.randint(lo, hi + 1, (int(draw.sum()),), device=env.device)
+    env._random_episode_limit = limit
+    return env.episode_length_buf >= limit
 
 
 def collision_player_ball(

@@ -8,6 +8,7 @@ i.e. exactly what a tournament worker hands to _make_eval_env.
 
 import ast
 import importlib
+import json
 import importlib.util
 import math
 import sys
@@ -123,9 +124,12 @@ def make_eval_env(monkeypatch):
         make=make,
     )
     source = (SCRIPTS / "dreamer/evaluation.py").read_text()
-    function = next(
-        node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == "_make_eval_env"
-    )
+    functions = [
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("_make_eval_env", "_plain", "_enabled", "_collision_mode", "_command_stages")
+    ]
     namespace = {
         "gym": fake_gym,
         "importlib": importlib,
@@ -139,8 +143,17 @@ def make_eval_env(monkeypatch):
         "OpponentActionWrapper": observation.OpponentActionWrapper,
         "ObservationNoiseWrapper": observation.ObservationNoiseWrapper,
         "VelocityScaleWrapper": velocity.VelocityScaleWrapper,
+        # 5-bar sim-to-real stages (2026-10-27): command timing, command-side wall brake, own-state copies.
+        "json": json,
+        "CommandTimingWrapper": _load(TASK / "wrappers/command_timing_wrapper.py", "klask_command_timing").CommandTimingWrapper,
+        "CommandWallBrakeWrapper": _load(
+            TASK / "wrappers/command_wall_brake_wrapper.py", "klask_command_wall_brake"
+        ).CommandWallBrakeWrapper,
+        "OwnStateObservationWrapper": _load(
+            TASK / "wrappers/own_state_observation_wrapper.py", "klask_own_state_observation"
+        ).OwnStateObservationWrapper,
     }
-    exec(compile(ast.Module(body=[function], type_ignores=[]), "evaluation.py", "exec"), namespace)
+    exec(compile(ast.Module(body=functions, type_ignores=[]), "evaluation.py", "exec"), namespace)
     RecordingActuatorModel.built = []
     return namespace["_make_eval_env"], sims
 

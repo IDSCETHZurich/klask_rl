@@ -13,6 +13,8 @@ PAYOFF = {
     "player_in_goal": 0.0,
     "opponent_in_goal": 1.0,
     "time_out": 0.5,
+    "biscuits_won": 1.0,  # env.biscuits (2026-11-18): the opponent's striker held >= 2 biscuits
+    "biscuits_lost": 0.0,
 }
 
 
@@ -125,6 +127,7 @@ def generate_report(directory):
                 "opponent": match["b"],
                 "condition": match["condition"],
                 "primary": match["primary"],
+                **({"goal_rule": match["goal_rule"]} if "goal_rule" in match else {}),
                 "complete": complete,
                 **statistics(values, plan["bootstrap_samples"], plan["bootstrap_seed"]),
             }
@@ -190,8 +193,9 @@ def generate_report(directory):
         "|---|---|---|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for row in rows:
+        condition = row["condition"] + (f" (goal rule {row['goal_rule']})" if "goal_rule" in row else "")
         lines.append(
-            f"| {row['agent']} | {row['opponent']} | {row['condition']} | {row['N']} | "
+            f"| {row['agent']} | {row['opponent']} | {condition} | {row['N']} | "
             f"{row['W']} | {row['L']} | {row['D']} | {row['score']:.5f} | {row['decisive_ratio']} | "
             f"[{row['score_ci_low']:.5f}, {row['score_ci_high']:.5f}] | {row['complete']} |"
         )
@@ -219,6 +223,8 @@ def generate_report(directory):
                 else (row["score_ci_low"], row["score_ci_high"])
             )
             ratio = w / l if l else ("infinity" if w else "undefined")
+            if "goal_rule" in row:
+                b = f"{b} (goal rule {row['goal_rule']})"
             lines.append(
                 f"| {a} | {b} | {row['N']} | {w} | {l} | {row['D']} | {score:.5f} | "
                 f"{ratio} | [{lo:.5f}, {hi:.5f}] | {row['complete']} |"

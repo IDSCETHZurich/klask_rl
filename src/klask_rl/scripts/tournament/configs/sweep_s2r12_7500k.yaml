@@ -1,0 +1,32 @@
+# Checkpoint sweep of the table fine-tune ft_s2r12_lowlat_dynbp (every 250k steps, about 50 games each): the final 7.5M checkpoint (added after the sweep started) vs both fixed opponents
+# (the rig's current favourite, ft_s2r13s at 4.5M). Both seats on the fine-tune's table hardware (from_agent; per-seat vector limits are not supported),
+# camera delay 60/40, no opponent command (zero), 50 games per match (two legs of 25, sides swapped), 30 s games.
+# CPU run (--device cpu). Ranking: win rate (draws half) per checkpoint.
+hardware: {from_agent: S12-7250k}
+observation_delay: {min_steps: 1, max_steps: 2, step_probs: [0.6, 0.4]}
+games: 50
+num_envs: 25
+episode_length_s: 30.0
+seed: 0
+bootstrap_samples: 10000
+bootstrap_seed: 2026
+agents:
+  D-RSSM:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7250000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+  R13s-4.5M:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r13s_dynbp/checkpoint_4500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r13s_dynbp/.hydra/config.yaml
+  PPO-B:
+    kind: ppo
+    checkpoint: logs/rl_games/klask/new_agent_from_pretrained/new_AM/export/klask_ppo_nn_v1.1.pth
+    config: logs/rl_games/klask/new_agent_from_pretrained/new_AM/params/agent.yaml
+  S12-7500k:
+    kind: dreamer
+    checkpoint: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/checkpoint_7500000.pt
+    config: logs/dreamer/training/r2_pfsp_v2/ft_s2r12_lowlat_dynbp/.hydra/config.yaml
+matches:
+  - {id: s12_7500k_vs_r13s, a: S12-7500k, b: R13s-4.5M, condition: zero, primary: true, action_timing: aligned}
+  - {id: s12_7500k_vs_ppob, a: S12-7500k, b: PPO-B, condition: zero, primary: true, action_timing: aligned}

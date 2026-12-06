@@ -58,8 +58,9 @@ def selected_devices(args):
     if devices is not None and single is not None:
         raise ValueError("Use either --devices or --device")
     devices = list(devices) if devices is not None else ([single] if single else ["cuda:0", "cuda:1"])
-    if not devices or any(re.fullmatch(r"cuda:(0|[1-9][0-9]*)", device) is None for device in devices):
-        raise ValueError("Devices must be explicit CUDA indices, e.g. --devices cuda:0 cuda:1")
+    # "cpu" (2026-10-29): a CPU-only run (sim and policies on CPU; slow, but no GPU), e.g. --device cpu.
+    if not devices or any(re.fullmatch(r"cuda:(0|[1-9][0-9]*)|cpu", device) is None for device in devices):
+        raise ValueError("Devices must be explicit CUDA indices or cpu, e.g. --devices cuda:0 cuda:1")
     if len(set(devices)) != len(devices):
         raise ValueError("Duplicate GPU indices would schedule two workers on the same GPU")
     return devices
@@ -69,7 +70,7 @@ def gpu_blockers(devices):
     import torch
 
     count = torch.cuda.device_count()
-    missing = [device for device in devices if int(device.split(":")[1]) >= count]
+    missing = [device for device in devices if device != "cpu" and int(device.split(":")[1]) >= count]
     if missing:
         return [
             (
@@ -147,9 +148,10 @@ def checkpoint_info(kind, path):
         u_size = 0
         if "rssm._u._prior.3.weight" in state:
             u_size = state["rssm._u._prior.3.weight"].shape[0]
-        # 5 = separated input with an availability bit (D-RSSM-drop).
-        if action_dim - u_size not in (2, 4, 5):
-            raise ValueError(f"Expected 2D or separated 4D/5D RSSM input, found {action_dim} (u {u_size})")
+        # 5 = separated input with an availability bit (D-RSSM-drop); 8 / 9 = the same with position + velocity
+        # actions (env.action_mode position_velocity, 4 columns per player; 5-bar sim-to-real run 2026-10-27).
+        if action_dim - u_size not in (2, 4, 5, 8, 9):
+            raise ValueError(f"Expected 2D or separated 4D/5D/8D/9D RSSM input, found {action_dim} (u {u_size})")
         return {
             "format": "agent_state_dict",
             "rssm_action_dim": action_dim - u_size,
@@ -186,6 +188,36 @@ def checkpoint_info(kind, path):
     raise ValueError(f"Unsupported agent kind {kind}")
 
 
+# Encoder own-state copies of each seat's peg (evaluation._make_eval_env env.own_state_copies; policies.DreamerPolicy).
+OWN_STATE_KEYS = ["own_state", "opponent_own_state"]
+ENCODER_STATE_KEYS = ["own_state_encoder", "opponent_own_state_encoder"]
+
+
+def own_state_copies(agents, players):
+    """env.own_state_copies for players trained with env.own_state_only (their encoder-like errors) or
+    env.action_mode position_velocity (5-bar sim-to-real runs, 2026-10-27); None when no player needs them."""
+    needed, errors = False, []
+    for name in sorted(players):
+        agent = agents[name]
+        if agent["kind"] != "dreamer" or not Path(agent["config"]).is_file():
+            continue
+        train_env = OmegaConf.load(agent["config"]).get("env") or {}
+        if str(train_env.get("action_mode", "velocity")) == "position_velocity":
+            needed = True
+        if train_env.get("own_state_only", False):
+            needed = True
+            node = train_env.get("own_state_errors")
+            errors.append(OmegaConf.to_container(node, resolve=True) if node is not None else {})
+    if not needed:
+        return None
+    copies = {"true_keys": list(OWN_STATE_KEYS)}
+    if errors:
+        if any(e != errors[0] for e in errors):
+            raise ValueError(f"Own-state agents trained with different encoder errors: {errors}")
+        copies["encoder"] = {"keys": list(ENCODER_STATE_KEYS), **errors[0]}
+    return copies
+
+
 def build_plan(args):
     devices = selected_devices(args)
     config = yaml.safe_load(args.config.read_text())
@@ -203,6 +235,17 @@ def build_plan(args):
             raise ValueError("Invalid opponent input condition")
         if any(c not in ("exact", "random", "zero", "mirror") for c in match.get("agent_conditions", {}).values()):
             raise ValueError("Invalid per-agent opponent input condition")
+    # Optional goal rules (2026-11-18, sys-ID new recipe): play every selected match once per rule in `goal_rules`,
+    # "stock" (the 19.05 mm circle at the 20 ms env step; env.goal_model off) and/or "model" (the fitted goal model,
+    # goal_model.py), as separate matches "<id>__goal_<rule>", so new-recipe results stay comparable with the old ones.
+    # The model's values: the `goal_model` block of this config, else the D-RSSM provider's env.goal_model block.
+    # Absent: every match plays the provider env as before (the plan and manifest keep their old layout).
+    goal_rules = config.get("goal_rules")
+    if goal_rules is not None:
+        goal_rules = [str(rule) for rule in goal_rules]
+        if not goal_rules or len(set(goal_rules)) != len(goal_rules) or set(goal_rules) - {"stock", "model"}:
+            raise ValueError("goal_rules must be a nonempty list of distinct rules out of 'stock' and 'model'")
+        matches = [dict(m, id=f"{m['id']}__goal_{rule}", goal_rule=rule) for m in matches for rule in goal_rules]
     players = {name for m in matches for name in (m["a"], m["b"])}
     required_agents = players | {"D-RSSM"}
     # Optional match hardware (match_hardware.py): absent = the D-RSSM provider's own block, unchanged.
@@ -262,6 +305,7 @@ def build_plan(args):
     dreamer_path = Path(agents["D-RSSM"]["config"])
     evaluation_config = None
     hardware_info = None
+    goal_rules_info = None
     if dreamer_path.is_file():
         cfg = OmegaConf.load(dreamer_path)
         if "defaults" in cfg:
@@ -300,6 +344,15 @@ def build_plan(args):
                 "opponent_in_goal",
             )
         }
+        # Optional camera latency (2026-10-26, deployment fine-tune ft_enc_delay_dynbp): both seats see observations
+        # (state and images) from min_steps-max_steps env steps ago, drawn per env at every reset, as in training
+        # (env.observation_delay, wrappers/observation_delay_wrapper.py). Off unless the tournament config sets it.
+        delay = config.get("observation_delay")
+        env["observation_delay"] = (
+            {"enable": True, **{k: v for k, v in dict(delay).items() if k != "enable"}}
+            if delay and dict(delay).get("enable", True)
+            else {"enable": False}
+        )
         env["domain_randomization"] = {
             key: {"enable": False}
             for key in (
@@ -315,6 +368,9 @@ def build_plan(args):
             # max_acceleration, actuator_model, actuator_lag and collision_avoidance before the actuator
             # checkpoint below is resolved.
             hardware_info = plan_hardware(hardware_setting, env, agents, blockers, players)
+        copies = own_state_copies(agents, players)
+        if copies is not None:
+            env["own_state_copies"] = copies
         # The shared block's learned actuator model and, per_agent, every agent block's (match_hardware.py).
         actuators = [env.get("actuator_model", {})]
         actuators += [block.get("actuator_model") or {} for block in env.get("per_agent_hardware", {}).values()]
@@ -331,6 +387,30 @@ def build_plan(args):
                 actuator["sha256"] = sha256(path)
         if env["task"] != "isaaclab_Klask-Rl-Dreamer-Sprite-v0":
             raise ValueError("This protocol is validated for the supplied sprite Dreamer training config")
+        if goal_rules is not None:
+            block = config.get("goal_model")
+            source = "tournament config"
+            if block is None:
+                block, source = env.get("goal_model"), "D-RSSM provider env"
+            block = {k: v for k, v in dict(block or {}).items() if k != "enable"}
+            fitted = ("R", "R_out", "a_f", "t_c0", "sigma", "k_n", "k_t", "v_t_min")
+            if "model" in goal_rules and not all(k in block for k in fitted):
+                blockers.append(f"goal_rules 'model' needs a goal_model block with {fitted} (tournament config or provider env)")
+            goal_rules_info = {"rules": goal_rules, "goal_model": block, "source": source}
+        # Optional new-recipe match geometry (2026-11-18; absent = every match as before):
+        #   train_geometry: true  -> the goal holes at the provider's env.goal_hole_y (training holes) and the board
+        #                            fix (env.board_geometry on; the provider's block, else its default faces);
+        #   biscuits: {...}       -> env.biscuits for the matches (enable true unless given), e.g. {fraction: 1.0}.
+        # A provider env with biscuits on gets them switched off unless the config asks for them ("biscuits when asked").
+        if config.get("train_geometry"):
+            if env.get("goal_hole_y") is None:
+                blockers.append("train_geometry needs env.goal_hole_y in the D-RSSM provider config")
+            env["eval_train_geometry"] = True
+            env["board_geometry"] = {**dict(env.get("board_geometry") or {}), "enable": True}
+        if config.get("biscuits") is not None:
+            env["biscuits"] = {**dict(env.get("biscuits") or {}), "enable": True, **dict(config["biscuits"])}
+        elif dict(env.get("biscuits") or {}).get("enable", False):
+            env["biscuits"] = {**dict(env["biscuits"]), "enable": False}
 
     ppo_config = Path(agents["PPO-B"]["config"]) if "PPO-B" in agents else None
     if ppo_config is not None and ppo_config.is_file():
@@ -401,6 +481,7 @@ def build_plan(args):
                 "trajectory_domain",
                 "trajectory_agent",
                 "record_states",
+                "goal_rule",
             ):
                 if key in match:
                     jobs[-1][key] = match[key]
@@ -457,6 +538,8 @@ def build_plan(args):
     if hardware_info is not None:
         # Only when the config sets `hardware`: manifests of provider-hardware configs keep their layout.
         plan["hardware"] = hardware_info
+    if goal_rules_info is not None:
+        plan["goal_rules"] = goal_rules_info  # only with `goal_rules` (worker.configuration_for_job applies it per job)
     plan["protocol"] = (
         "balanced seats; fixed per-env episode quotas; explicit per-job action timing; post-reset observations"
     )

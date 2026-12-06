@@ -1,0 +1,26 @@
+{
+  "object_type": "biscuit",
+  "source_image": "play_left_20261117_204229_sysid_biscuit_hand_01 t 267.5-270.4 s (median of 200 frames)",
+  "position_m": [
+    0.1271477353081716,
+    0.20365813296242175
+  ],
+  "position_px": [
+    199,
+    318
+  ],
+  "sprite_size_px": [
+    29,
+    29
+  ],
+  "offset_px": [
+    13.59,
+    14.22
+  ],
+  "image_size_px": [
+    657,
+    500
+  ],
+  "detector_conf": 1.0,
+  "note": "one free biscuit at rest, hand away; evening 11-17, hand_01: beside the left KLASK letters; fills cell (0.147, 0.16) (48 mm from its centre)"
+}

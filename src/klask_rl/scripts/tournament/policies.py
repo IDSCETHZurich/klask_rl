@@ -5,7 +5,17 @@ import torch
 
 class DreamerPolicy:
     def __init__(
-        self, agent, num_envs, seat, opponent_input, seed=0, action_timing="aligned", state_dim=None, state_units=None
+        self,
+        agent,
+        num_envs,
+        seat,
+        opponent_input,
+        seed=0,
+        action_timing="aligned",
+        state_dim=None,
+        state_units=None,
+        own_state_keys=None,
+        position_velocity=None,
     ):
         if opponent_input not in ("exact", "random", "zero", "mirror"):
             raise ValueError(f"Unknown opponent input: {opponent_input}")
@@ -20,8 +30,21 @@ class DreamerPolicy:
         self.state_dim = state_dim
         # ... divided by these units when the agent was trained with env.state_units (one per value).
         self.state_units = state_units
+        # Own-state agents (env.own_state_only, 5-bar sim-to-real run 2026-10-27) read their own peg [x, y, vx, vy]
+        # from the undelayed encoder copies (seat 0 key, seat 1 key; env.own_state_copies) instead of the state.
+        self.own_state_keys = own_state_keys
+        # Position + velocity agents (env.action_mode position_velocity): {"keys", "max_velocity", "kp", "box_x",
+        # "box_y"}. The 4 action columns (p_x, p_y, v_x, v_y) become the velocity command as
+        # PositionVelocityActionWrapper does in training, from the TRUE own position (keys = the exact copies).
+        # Their world model saw the opponent's 4 (p, v) columns, which no velocity-command opponent provides:
+        # only the zero and random opponent inputs are defined.
+        self.position_velocity = position_velocity
+        if position_velocity is not None and opponent_input not in ("zero", "random"):
+            raise ValueError(f"Position + velocity agents support the zero and random opponent inputs, not {opponent_input}")
         self.opponent_input = opponent_input
         self.state = agent.get_initial_state(num_envs)
+        device = self.state["prev_action"].device
+        self.last_raw = torch.zeros(num_envs, 4, device=device) if position_velocity is not None else None
         self.action_timing = action_timing
         self.delayed_other = None
         self.random_generator = torch.Generator(device=self.state["prev_action"].device).manual_seed(seed)
@@ -35,6 +58,10 @@ class DreamerPolicy:
         own = previous_actions[:, 2 * self.seat : 2 * self.seat + 2]
         other_seat = 1 - self.seat
         other = previous_actions[:, 2 * other_seat : 2 * other_seat + 2]
+        if self.position_velocity is not None:
+            # The world model's own slot is the agent's last (p, v) action, not the velocity command it became.
+            own = self.last_raw
+            other = torch.zeros_like(own)
         if self.action_timing == "legacy":
             delayed = torch.zeros_like(other) if self.delayed_other is None else self.delayed_other
             self.delayed_other = other.masked_fill(is_first[:, None], 0).clone()
@@ -55,7 +82,10 @@ class DreamerPolicy:
         # Both slots must describe the transition that produced this observation.
         # The simulator's auto-reset observation starts a fresh recurrent state.
         self.state["prev_action"] = wm_action.masked_fill(is_first[:, None], 0)
-        policy_obs = observations["policy" if self.seat == 0 else "opponent"]
+        if self.own_state_keys is not None:
+            policy_obs = observations[self.own_state_keys[self.seat]]
+        else:
+            policy_obs = observations["policy" if self.seat == 0 else "opponent"]
         obs = {
             "policy": self._state(policy_obs),
             "image": observations["image" if self.seat == 0 else "opponent_image"],
@@ -65,7 +95,20 @@ class DreamerPolicy:
         }
         action, self.state = self.agent.act(obs, self.state, eval=True)
         # Clone: compiled inference can reuse its output buffer on the next call.
+        if self.position_velocity is not None:
+            self.last_raw = action.clone()
+            return self._velocity_command(self.last_raw, observations)
         return action.clone()
+
+    def _velocity_command(self, raw, observations):
+        """(p_x, p_y, v_x, v_y) in [-1, 1] -> velocity command in [-1, 1] (PositionVelocityActionWrapper.convert)."""
+        pv = self.position_velocity
+        position = observations[pv["keys"][self.seat]][:, 0:2]
+        lo = torch.tensor([pv["box_x"][0], pv["box_y"][0]], dtype=raw.dtype, device=raw.device)
+        hi = torch.tensor([pv["box_x"][1], pv["box_y"][1]], dtype=raw.dtype, device=raw.device)
+        a = raw.clamp(-1.0, 1.0)
+        target = lo + (a[:, 0:2] + 1.0) * 0.5 * (hi - lo)
+        return (a[:, 2:4] + pv["kp"] * (target - position) / pv["max_velocity"]).clamp(-1.0, 1.0)
 
 
     def _mirror_slot(self, observations, is_first, own):

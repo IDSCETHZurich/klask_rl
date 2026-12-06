@@ -68,8 +68,9 @@ def _load_h2h_row(npz_path: str) -> dict:
     if _scalar("outcome_schema_version") >= 2:
         # Raw termination counters can overlap; each game has one outcome.
         outcomes = data["outcome"]
-        player_wins = int(np.isin(outcomes, [0, 3]).sum())
-        opponent_wins = int(np.isin(outcomes, [1, 2]).sum())
+        # codes 5 / 6 exist only with env.biscuits (eval_metrics.BISCUIT_OUTCOMES: biscuits_won / biscuits_lost)
+        player_wins = int(np.isin(outcomes, [0, 3, 5]).sum())
+        opponent_wins = int(np.isin(outcomes, [1, 2, 6]).sum())
         draws = int((outcomes == 4).sum())
 
     if "meta_player_checkpoint" in data.files:

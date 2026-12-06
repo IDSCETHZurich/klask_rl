@@ -239,6 +239,14 @@ _SPRITE_ASSETS_DIR = os.path.normpath(
 )
 
 
+def resolve_background_path(path: str) -> str:
+    """env.background_path -> a file: absolute paths as given, bare names under the sprite assets' background folder."""
+    full = path if os.path.isabs(path) else os.path.join(_SPRITE_ASSETS_DIR, "background", path)
+    if not os.path.isfile(full):
+        raise FileNotFoundError(f"env.background_path: no file {full}")
+    return full
+
+
 @configclass
 class AugmentationAxisCfg:
     """Per-axis sprite-augmentation configuration.
@@ -268,6 +276,9 @@ class AugmentationCfg:
     color_temp: AugmentationAxisCfg = AugmentationAxisCfg()
     saturation: AugmentationAxisCfg = AugmentationAxisCfg()
     hue: AugmentationAxisCfg = AugmentationAxisCfg()
+    # Gaussian blur sigma [output px] of the final image, one level per game (s2r12b, 2026-10-30); not precomputed,
+    # so it does not multiply the variant count.
+    blur: AugmentationAxisCfg = AugmentationAxisCfg()
 
 
 @configclass

@@ -69,9 +69,10 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--fps", type=int, default=50, help="50 = real time (one frame per 20 ms control step)")
     parser.add_argument("--width", type=int, default=384)
+    parser.add_argument("--background", default="median_background.png", help="file in sprite_renderer/assets/background")
     args = parser.parse_args()
     height = int(round(args.width * 0.42 / 0.32))
-    renderer = BoardRenderer(sprite_dir=str(RENDERER / "assets/sprites"), background_path=str(RENDERER / "assets/background/median_background.png"),
+    renderer = BoardRenderer(sprite_dir=str(RENDERER / "assets/sprites"), background_path=str(RENDERER / "assets/background" / args.background),
                              output_size=(args.width, height), target_frame="sim")
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)

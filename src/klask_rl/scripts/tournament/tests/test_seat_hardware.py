@@ -166,9 +166,10 @@ def make_eval_env(monkeypatch):
     functions = [
         node
         for node in ast.parse(source).body
-        if isinstance(node, ast.FunctionDef) and node.name in ("_make_eval_env", "_seat_hardware_chain")
+        if isinstance(node, ast.FunctionDef)
+        and node.name in ("_make_eval_env", "_seat_hardware_chain", "_plain", "_enabled", "_collision_mode", "_command_stages")
     ]
-    assert len(functions) == 2
+    assert len(functions) == 6
     namespace = {
         "gym": fake_gym,
         "importlib": importlib,
@@ -182,6 +183,15 @@ def make_eval_env(monkeypatch):
         "OpponentActionWrapper": observation.OpponentActionWrapper,
         "ObservationNoiseWrapper": observation.ObservationNoiseWrapper,
         "VelocityScaleWrapper": velocity.VelocityScaleWrapper,
+        # 5-bar sim-to-real stages (2026-10-27): command timing, command-side wall brake, own-state copies.
+        "json": json,
+        "CommandTimingWrapper": _load(TASK / "wrappers/command_timing_wrapper.py", "klask_command_timing").CommandTimingWrapper,
+        "CommandWallBrakeWrapper": _load(
+            TASK / "wrappers/command_wall_brake_wrapper.py", "klask_command_wall_brake"
+        ).CommandWallBrakeWrapper,
+        "OwnStateObservationWrapper": _load(
+            TASK / "wrappers/own_state_observation_wrapper.py", "klask_own_state_observation"
+        ).OwnStateObservationWrapper,
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), "evaluation.py", "exec"), namespace)
     return namespace["_make_eval_env"], sims
@@ -297,6 +307,67 @@ def test_mixed_seats_each_get_exactly_their_own_hardware(make_eval_env, seat0, s
     assert chain[0].max_acceleration == tuple(PRESETS[s]["max_acceleration"] for s in (seat0, seat0, seat1, seat1))
     # v1 seat peaks at its 0.4 m/s scale (model output), v2 seat reaches v2 speeds.
     assert mixed["received"][..., 2 * v2_seat : 2 * v2_seat + 2].abs().max() > 1.2
+
+
+def _s2r_block():
+    """A 5-bar sim-to-real seat (config-sprite-v3-5bar-s2r.yaml, 2026-10-27): command-side wall brake and command
+    timing with the learned model inside them. No command hold and fixed lag/gain, so the chains draw identical
+    values whichever seats carry the block."""
+    block = _block("v1")
+    block.update(
+        max_velocity=0.7,
+        max_acceleration=15.0,
+        collision_avoidance={
+            "enable": True,
+            "mode": "command",
+            "box_x": [-0.15, 0.15],
+            "box_y": [-0.20, -0.03],
+            "ramp_speed": 0.68,
+            "ramp_distance": 0.0875,
+            "lead_s": 0.036,
+        },
+        command_timing={"enable": True, "hold_prob": 0.0, "lag_frac": [0.5, 0.5], "gain": [0.97, 0.97]},
+    )
+    return block
+
+
+def test_shared_s2r_chain_is_the_training_chain(make_eval_env):
+    env, _ = _run(make_eval_env, _env_config(shared=_s2r_block()))
+    assert _names(env) == [
+        "VelocityScaleWrapper",
+        "CommandWallBrakeWrapper",
+        "CommandTimingWrapper",
+        "ActuatorModelWrapper",
+        "OpponentActionWrapper",
+    ]
+
+
+@pytest.mark.parametrize("s2r_seat", [0, 1])
+def test_s2r_seat_against_a_v1_seat_gets_exactly_its_own_hardware(make_eval_env, s2r_seat):
+    blocks = [_block("v1"), _block("v1")]
+    blocks[s2r_seat] = _s2r_block()
+    _, alone_s2r = _run(make_eval_env, _env_config(shared=_s2r_block()))
+    _, alone_v1 = _run(make_eval_env, _env_config(shared=_block("v1")))
+    env, mixed = _run(make_eval_env, _env_config(seats=blocks))
+    own, other = slice(2 * s2r_seat, 2 * s2r_seat + 2), slice(2 - 2 * s2r_seat, 4 - 2 * s2r_seat)
+    for key in mixed:
+        assert torch.equal(mixed[key][..., own], alone_s2r[key][..., own]), key
+        assert torch.equal(mixed[key][..., other], alone_v1[key][..., other]), key
+    assert not torch.equal(mixed["received"][..., own], alone_v1["received"][..., own])
+    chain = _chain(env)
+    assert _names(env) == [
+        "VelocityScaleWrapper",
+        "ActuatorModelWrapper",
+        "CommandWallBrakeWrapper",
+        "CommandTimingWrapper",
+        "ActuatorModelWrapper",
+        "OpponentActionWrapper",
+        "KlaskRlCollisionAvoidanceWrapper",
+    ]
+    v1_peg = (chain[1]._peg1, chain[1]._peg2)
+    s2r_peg = (chain[4]._peg1, chain[4]._peg2)
+    assert v1_peg == (s2r_seat == 1, s2r_seat == 0) and s2r_peg == (s2r_seat == 0, s2r_seat == 1)
+    assert chain[-1]._pegs == (s2r_seat == 1, s2r_seat == 0)  # realised clipping on the v1 seat only
 
 
 def test_uncapped_and_unclipped_seats(make_eval_env):

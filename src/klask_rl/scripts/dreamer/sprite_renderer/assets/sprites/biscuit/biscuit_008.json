@@ -1,0 +1,26 @@
+{
+  "object_type": "biscuit",
+  "source_image": "play_left_20261117_141636_sysid_biscuit_cal_03 t 44.6-46.7 s (median of 196 frames)",
+  "position_m": [
+    0.25357940703630977,
+    0.23349271652171602
+  ],
+  "position_px": [
+    396,
+    365
+  ],
+  "sprite_size_px": [
+    29,
+    29
+  ],
+  "offset_px": [
+    14.07,
+    13.83
+  ],
+  "image_size_px": [
+    657,
+    501
+  ],
+  "detector_conf": 1.0,
+  "note": "one free biscuit at rest, hand away"
+}

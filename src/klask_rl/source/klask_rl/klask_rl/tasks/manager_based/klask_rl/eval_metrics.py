@@ -50,6 +50,14 @@ TERM_NAME_MAP = {
     "time_out": "time_expired",
 }
 
+# env.biscuits (2026-11-18): the 2-stuck rule's endings. Used only when the env has them (codes 5 and 6, appended), so an
+# evaluation without biscuits writes exactly the same files as before. biscuits_won = the opponent's striker held >= 2
+# (player wins); biscuits_lost = the player's did (opponent wins). A terminal biscuit point outranks a time-out.
+BISCUIT_OUTCOMES = ("biscuits_won", "biscuits_lost")
+BISCUIT_TERM_MAP = {"biscuits_won": "player_won_biscuits", "biscuits_lost": "opponent_won_biscuits"}
+BISCUIT_PRIORITY = ("goal_scored", "goal_conceded", "biscuits_won", "biscuits_lost", "player_in_goal", "opponent_in_goal",
+                    "time_out")
+
 
 def _mean_or_nan(values: Iterable[float]) -> float:
     arr = np.asarray(list(values), dtype=np.float64)
@@ -97,6 +105,10 @@ class EvalMetricsTracker:
         self._contact_eps: float = float(contact_threshold)
 
         self._term_manager = unwrapped.termination_manager
+        self._has_biscuits = any(n in self._term_manager._term_names for n in BISCUIT_OUTCOMES)
+        self._outcome_names = OUTCOME_NAMES + BISCUIT_OUTCOMES if self._has_biscuits else OUTCOME_NAMES
+        self._priority = BISCUIT_PRIORITY if self._has_biscuits else OUTCOME_PRIORITY
+        self._term_map = {**TERM_NAME_MAP, **BISCUIT_TERM_MAP} if self._has_biscuits else TERM_NAME_MAP
 
         self._ball_cfg = SceneEntityCfg("ball")
         self._ball_cfg.resolve(unwrapped.scene)
@@ -118,7 +130,7 @@ class EvalMetricsTracker:
         self._steps_opponent_half = torch.zeros(N, dtype=torch.int64, device=d)
 
         self.total_games: int = 0
-        self.term_counts: dict[str, int] = {v: 0 for v in TERM_NAME_MAP.values()}
+        self.term_counts: dict[str, int] = {v: 0 for v in self._term_map.values()}
 
         self.player_contacts: list[int] = []
         self.opponent_contacts: list[int] = []
@@ -129,7 +141,7 @@ class EvalMetricsTracker:
         self.game_length_s: list[float] = []
         self.outcome: list[int] = []
         self.termination_flags: list[list[bool]] = []
-        self._outcome_counts = [0] * len(OUTCOME_NAMES)
+        self._outcome_counts = [0] * len(self._outcome_names)
 
     def _zero_envs(self, mask: torch.Tensor) -> None:
         self._step_count[mask] = 0
@@ -175,7 +187,7 @@ class EvalMetricsTracker:
         term_name_to_idx = {name: i for i, name in enumerate(self._term_manager._term_names)}
         # Keep the canonical code even when an earlier termination is disabled.
         priority_indices = [
-            (OUTCOME_NAMES.index(n), term_name_to_idx[n]) for n in OUTCOME_PRIORITY if n in term_name_to_idx
+            (self._outcome_names.index(n), term_name_to_idx[n]) for n in self._priority if n in term_name_to_idx
         ]
         td_done_cpu = td[done_mask_term].detach().cpu()
         outcome_codes = []
@@ -188,8 +200,8 @@ class EvalMetricsTracker:
         # Validate the entire batch before mutating any game-level accounting.
         self.total_games += num_done
         for i, term_name in enumerate(self._term_manager._term_names):
-            if term_name in TERM_NAME_MAP:
-                count_key = TERM_NAME_MAP[term_name]
+            if term_name in self._term_map:
+                count_key = self._term_map[term_name]
                 self.term_counts[count_key] += int(td_done_cpu[:, i].sum().item())
 
         done_envs = done_mask_self.nonzero(as_tuple=True)[0].tolist()
@@ -228,11 +240,11 @@ class EvalMetricsTracker:
 
     @property
     def player_wins(self) -> int:
-        return self._outcome_counts[0] + self._outcome_counts[3]
+        return self._outcome_counts[0] + self._outcome_counts[3] + (self._outcome_counts[5] if self._has_biscuits else 0)
 
     @property
     def opponent_wins(self) -> int:
-        return self._outcome_counts[1] + self._outcome_counts[2]
+        return self._outcome_counts[1] + self._outcome_counts[2] + (self._outcome_counts[6] if self._has_biscuits else 0)
 
     @property
     def draws(self) -> int:
@@ -246,6 +258,13 @@ class EvalMetricsTracker:
             f"  Player fell in goal (player_in)   : {tc['player_in_goal']}",
             f"  Opponent fell in goal (opp_in)    : {tc['opponent_in_goal']}",
             f"  Time expired (time_out)           : {tc['time_expired']}",
+        ]
+        if self._has_biscuits:
+            lines += [
+                f"  Player won by biscuits (opp. 2+)  : {tc['player_won_biscuits']}",
+                f"  Opponent won by biscuits (pl. 2+) : {tc['opponent_won_biscuits']}",
+            ]
+        lines += [
             "-" * 50,
             f"  Player wins  : {self.player_wins}",
             f"  Opponent wins: {self.opponent_wins}",
@@ -253,6 +272,10 @@ class EvalMetricsTracker:
         ]
         if self.total_games > 0:
             lines.append(f"  Player win rate: {self.player_wins / self.total_games * 100:.1f}%")
+            if self._has_biscuits:
+                g = self.total_games
+                lines.append(f"  Biscuit points lost / game: player {self._outcome_counts[6] / g:.3f}, "
+                             f"opponent {self._outcome_counts[5] / g:.3f}")
 
         outcome = np.asarray(self.outcome, dtype=np.int64)
         scored_mask = outcome == 0  # goal_scored
@@ -308,7 +331,7 @@ class EvalMetricsTracker:
             "frac_opponent_half": np.asarray(self.frac_opponent_half, dtype=np.float32),
             "game_length_s": np.asarray(self.game_length_s, dtype=np.float32),
             "outcome": np.asarray(self.outcome, dtype=np.int8),
-            "outcome_legend": np.asarray(OUTCOME_NAMES),
+            "outcome_legend": np.asarray(self._outcome_names),
             "dt": np.asarray(self.dt, dtype=np.float64),
             "contact_threshold": np.asarray(self._contact_eps, dtype=np.float64),
             "num_games": np.asarray(self.total_games, dtype=np.int64),

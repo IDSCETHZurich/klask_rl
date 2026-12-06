@@ -1,0 +1,26 @@
+{
+  "object_type": "biscuit",
+  "source_image": "play_left_20261117_141636_sysid_biscuit_cal_03 t 59.6-62.2 s (median of 200 frames)",
+  "position_m": [
+    0.3918382503159445,
+    0.03448336671607281
+  ],
+  "position_px": [
+    612,
+    54
+  ],
+  "sprite_size_px": [
+    29,
+    29
+  ],
+  "offset_px": [
+    14.01,
+    13.88
+  ],
+  "image_size_px": [
+    657,
+    501
+  ],
+  "detector_conf": 0.674,
+  "note": "one free biscuit at rest, hand away; on a white board line or mark: alpha completed by the 8 px disc"
+}
